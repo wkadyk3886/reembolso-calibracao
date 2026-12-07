@@ -6,6 +6,8 @@ import {
   encodeConnectHash,
   decodeConnectHash,
   hasBlockingDuplicates,
+  getMigratedGeminiModel,
+  summarizeInboxResult,
 } from '../../src/domain/formatters';
 import type { ReceiptItem } from '../../src/domain/types';
 
@@ -131,5 +133,40 @@ describe('frontend domain formatters', () => {
         { ...SAMPLE_ITEMS[1], status: 'DUPLICADO?' },
       ])
     ).toBe(true);
+  });
+
+  it('migrates deprecated Gemini models while preserving active ones', () => {
+    expect(getMigratedGeminiModel('gemini-2.5-flash')).toBe('gemini-3.5-flash-lite');
+    expect(getMigratedGeminiModel('gemini-2.0-flash')).toBe('gemini-3.5-flash-lite');
+    expect(getMigratedGeminiModel('models/gemini-2.5-flash')).toBe('gemini-3.5-flash-lite');
+    expect(getMigratedGeminiModel('gemini-2.5-pro')).toBe('gemini-3.8-flash');
+    expect(getMigratedGeminiModel('gemini-3.5-flash')).toBe('gemini-3.6-flash');
+
+    expect(getMigratedGeminiModel('gemini-3.5-flash-lite')).toBeNull();
+    expect(getMigratedGeminiModel('gemini-3.6-flash')).toBeNull();
+    expect(getMigratedGeminiModel('gemini-3.8-flash')).toBeNull();
+  });
+
+  it('summarizes inbox processing results surfacing errors clearly instead of silent 0 success', () => {
+    const allFailed = summarizeInboxResult(0, [{ fileName: 'a.pdf', reason: 'HTTP 404' }]);
+    expect(allFailed.isError).toBe(true);
+    expect(allFailed.message).toContain('1');
+    expect(allFailed.message).toContain('HTTP 404');
+    expect(allFailed.message).not.toContain('movidos para o lote');
+
+    const partial = summarizeInboxResult(2, [{ fileName: 'b.pdf', reason: 'HTTP 429' }]);
+    expect(partial.isError).toBe(true);
+    expect(partial.message).toContain('2');
+    expect(partial.message).toContain('1');
+    expect(partial.message).toContain('HTTP 429');
+
+    const ok = summarizeInboxResult(3, []);
+    expect(ok.isError).toBe(false);
+    expect(ok.message).toContain('3');
+    expect(ok.message).toContain('movidos para o lote');
+
+    const empty = summarizeInboxResult(0, []);
+    expect(empty.isError).toBe(false);
+    expect(empty.message).toContain('Nenhum arquivo compatível');
   });
 });

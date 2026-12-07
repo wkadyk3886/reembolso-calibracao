@@ -10,7 +10,7 @@ This project automates receipt reading, classification (`ENVIO` vs `RETIRADA` an
 - Responsive, installable PWA (React + Vite + TypeScript + Vanilla CSS) accessible on phone and PC.
 - Bidirectional synchronization with the user's private Google Sheet and Google Drive folder via a Google Apps Script JSON API bound to that Sheet.
 - Upload multiple receipt PDFs or screenshots (PNG/JPG/WebP/HEIC) from the app or process files dropped directly into the Drive inbox folder (`01 - Entrada`).
-- Multimodal extraction via Google Gemini API (`gemini-2.5-flash`) running server-side in Apps Script.
+- Multimodal extraction via Google Gemini API (`gemini-3.5-flash-lite`) running server-side in Apps Script.
 - Deterministic address matching against the configured company origin/destination address and an editable table of laboratories stored in the `Laboratórios` sheet tab.
 - Automatic sequential renaming (`recibo 01.<ext>`, `recibo 02.<ext>`, ...) stored in `02 - Lote Atual`, kept in sync on reorder/delete via collision-free two-pass renames.
 - WhatsApp-ready output: live-formatted text message, `wa.me` launcher, high-resolution PNG table image (`Tabela_Reembolso.png`) matching the spreadsheet style (4 or 5 columns), mobile Web Share API (`navigator.share({ files })`), and desktop `.zip` package download.

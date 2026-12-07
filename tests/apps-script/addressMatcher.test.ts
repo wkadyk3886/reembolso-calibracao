@@ -177,4 +177,30 @@ describe('01_AddressMatcher', () => {
     expect(ambiguous.motivoRevisao).toContain('LAB GAMA');
     expect(ambiguous.motivoRevisao).toContain('LAB DELTA');
   });
+
+  it('matches 99 Moto receipt destination when only laboratory name/alias appears without street or CEP', () => {
+    const labsWithNameOnlyDest = [
+      ...SAMPLE_LABS.filter((l) => l.id !== 'LAB-4'),
+      {
+        id: 'LAB-5',
+        nomePlanilha: 'LAB OMEGA',
+        apelidos: 'OMEGA, OMEGA INSTRUMENTS',
+        endereco: 'Rua das Flores, 50 - Jabaquara, São Paulo - SP, 04000-000',
+        termos: 'flores, 50, 04000-000',
+      },
+    ];
+    const trip99 = matcher.classifyTrip(
+      {
+        endereco_origem: 'Avenida Modelo, 1815',
+        endereco_destino: 'LAB OMEGA - Instrumentação Analítica',
+        confianca: 'ALTA',
+        observacao_equipamentos: '',
+      },
+      SAMPLE_COMPANY,
+      labsWithNameOnlyDest
+    );
+    expect(trip99.tipo).toBe('ENVIO');
+    expect(trip99.empresa).toBe('LAB OMEGA');
+    expect(trip99.status).toBe('OK');
+  });
 });

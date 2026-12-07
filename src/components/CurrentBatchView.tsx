@@ -11,6 +11,7 @@ import {
   Plus,
   Trash2,
   UploadCloud,
+  X,
 } from 'lucide-react';
 import { calculateBatchTotal, formatBRL, padReceiptNum } from '../domain/formatters';
 import type { Laboratory, ReceiptItem } from '../domain/types';
@@ -20,11 +21,13 @@ interface CurrentBatchViewProps {
   labs: Laboratory[];
   inboxPendingCount: number;
   inboxFolderUrl: string;
+  inboxErrors: Array<{ fileName: string; reason: string }>;
   isDemo: boolean;
   isBusy: boolean;
   uploadProgress: { current: number; total: number; fileName: string } | null;
   onUploadFiles: (files: FileList | File[]) => void;
   onProcessInbox: () => void;
+  onClearInboxErrors: () => void;
   onUpdateItem: (item: ReceiptItem) => void;
   onDeleteItem: (id: string) => void;
   onMoveItem: (index: number, direction: -1 | 1) => void;
@@ -38,11 +41,13 @@ export const CurrentBatchView: React.FC<CurrentBatchViewProps> = ({
   labs,
   inboxPendingCount,
   inboxFolderUrl,
+  inboxErrors,
   isDemo,
   isBusy,
   uploadProgress,
   onUploadFiles,
   onProcessInbox,
+  onClearInboxErrors,
   onUpdateItem,
   onDeleteItem,
   onMoveItem,
@@ -111,6 +116,50 @@ export const CurrentBatchView: React.FC<CurrentBatchViewProps> = ({
             >
               Analisar com IA Agora
             </button>
+          </div>
+        </div>
+      )}
+
+      {!isDemo && inboxErrors.length > 0 && (
+        <div
+          id="banner-inbox-errors"
+          className="banner crimson"
+          role="alert"
+          style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
+              <AlertTriangle size={18} />
+              <span>Falha ao analisar {inboxErrors.length} arquivo(s) da pasta 01 - Entrada</span>
+            </div>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={onClearInboxErrors}
+              aria-label="Fechar aviso de erros"
+              title="Fechar aviso"
+            >
+              <X size={15} />
+            </button>
+          </div>
+          <ul style={{ margin: 0, paddingLeft: 18, fontSize: '0.84rem', display: 'flex', flexDirection: 'column', gap: 4 }}>
+            {inboxErrors.slice(0, 5).map((err, idx) => (
+              <li key={`${err.fileName}-${idx}`} style={{ wordBreak: 'break-word' }}>
+                <strong>{err.fileName}</strong>: {err.reason}
+              </li>
+            ))}
+            {inboxErrors.length > 5 && (
+              <li>... e mais {inboxErrors.length - 5} erro(s).</li>
+            )}
+          </ul>
+          <div style={{ fontSize: '0.8rem', opacity: 0.9 }}>
+            {inboxErrors.some((e) => /404|gemini-2|no longer available/i.test(e.reason))
+              ? 'Dica: troque o Modelo Gemini em Configurações → Modelo de IA Gemini para "gemini-3.5-flash-lite" (ou recarregue a página) e tente novamente.'
+              : inboxErrors.some((e) => /GEMINI_API_KEY|401|403/i.test(e.reason))
+                ? 'Dica: confira sua Chave API Gemini na planilha (menu Reembolso Calibração → 3. Atualizar Chave API Gemini).'
+                : inboxErrors.some((e) => /429|quota|exhausted/i.test(e.reason))
+                  ? 'Dica: limite temporário do plano gratuito atingido. Aguarde ~1 minuto e clique novamente em Analisar com IA Agora.'
+                  : 'Dica: atualize o código do Apps Script na planilha caso o erro persista.'}
           </div>
         </div>
       )}

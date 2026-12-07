@@ -1,4 +1,4 @@
-import { padReceiptNum } from './formatters';
+import { DEFAULT_GEMINI_MODEL, padReceiptNum } from './formatters';
 import type { AppRemoteState, Laboratory, ReceiptItem } from './types';
 
 const DEMO_STORAGE_KEY = 'reembolso_calibracao_demo_v1';
@@ -134,7 +134,7 @@ export function createInitialDemoState(): AppRemoteState {
       EMPRESA_NOME: 'MINHA EMPRESA',
       EMPRESA_ENDERECO: 'Avenida Modelo, 1000 - Distrito Industrial - CEP 00000-000',
       EMPRESA_TERMOS: 'modelo, 1000, minha empresa',
-      MODELO_GEMINI: 'gemini-2.5-flash',
+      MODELO_GEMINI: DEFAULT_GEMINI_MODEL,
       PREFIXO_RECIBO: 'recibo ',
     },
     inboxPendingCount: 0,

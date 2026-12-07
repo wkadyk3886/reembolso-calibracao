@@ -230,6 +230,39 @@ function reconcileManualSheetEdits(storedItem, visibleRow) {
   return { changed: changed, item: updated };
 }
 
+function resolveSupportedMimeType(fileName, rawMimeType) {
+  var map = {
+    'application/pdf': 'application/pdf',
+    'image/png': 'image/png',
+    'image/jpeg': 'image/jpeg',
+    'image/jpg': 'image/jpeg',
+    'image/webp': 'image/webp',
+    'image/heic': 'image/heic',
+    'image/heif': 'image/heif',
+  };
+  var mime = String(rawMimeType || '').toLowerCase().trim();
+  if (map[mime]) {
+    return map[mime];
+  }
+  if (!mime || mime === 'application/octet-stream' || mime === 'binary/octet-stream') {
+    var extMap = {
+      pdf: 'application/pdf',
+      png: 'image/png',
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      webp: 'image/webp',
+      heic: 'image/heic',
+      heif: 'image/heif',
+    };
+    if (fileName && String(fileName).indexOf('.') !== -1) {
+      var parts = String(fileName).split('.');
+      var ext = parts[parts.length - 1].toLowerCase().replace(/[^a-z0-9]/g, '');
+      if (extMap[ext]) return extMap[ext];
+    }
+  }
+  return '';
+}
+
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     formatReceiptNumber: formatReceiptNumber,
@@ -243,5 +276,6 @@ if (typeof module !== 'undefined' && module.exports) {
     buildRenamedFilename: buildRenamedFilename,
     computeTwoPassRenamePlan: computeTwoPassRenamePlan,
     reconcileManualSheetEdits: reconcileManualSheetEdits,
+    resolveSupportedMimeType: resolveSupportedMimeType,
   };
 }

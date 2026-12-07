@@ -26,7 +26,7 @@ var SUPPORTED_MIME_TYPES = {
 
 var MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 var MAX_INBOX_BYTES = 15 * 1024 * 1024;
-var MAX_INBOX_BATCH = 8;
+var MAX_INBOX_BATCH = 4;
 
 function onOpen() {
   SpreadsheetApp.getUi()
@@ -37,6 +37,7 @@ function onOpen() {
     .addSeparator()
     .addItem('4. Processar Pasta Entrada', 'processarEntradaManual')
     .addItem('5. Reordenar e Renomear Recibos', 'reordenarPlanilhaManual')
+    .addItem('6. Testar API Gemini', 'testarGeminiManual')
     .addToUi();
 }
 
@@ -55,14 +56,27 @@ function ensureSheet(ss, name, headers) {
   return sheet;
 }
 
+function getRawConfigValue(ss, targetKey) {
+  var sheet = ss.getSheetByName(SHEET_NAMES.CONFIG);
+  if (!sheet || sheet.getLastRow() < 2) return '';
+  var rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, 2).getValues();
+  for (var i = 0; i < rows.length; i++) {
+    if (String(rows[i][0] || '').trim() === targetKey) {
+      return String(rows[i][1] || '').trim();
+    }
+  }
+  return '';
+}
+
 function getConfigMap(ss) {
   var sheet = ensureSheet(ss, SHEET_NAMES.CONFIG, ['Chave', 'Valor']);
   var lastRow = sheet.getLastRow();
+  var defaultModel = typeof DEFAULT_GEMINI_MODEL !== 'undefined' ? DEFAULT_GEMINI_MODEL : 'gemini-3.5-flash-lite';
   var map = {
     EMPRESA_NOME: 'EMPRESA',
     EMPRESA_ENDERECO: '',
     EMPRESA_TERMOS: '',
-    MODELO_GEMINI: 'gemini-2.5-flash',
+    MODELO_GEMINI: defaultModel,
     PREFIXO_RECIBO: 'recibo ',
     PASTA_RAIZ_ID: '',
     PASTA_ENTRADA_ID: '',
@@ -79,6 +93,7 @@ function getConfigMap(ss) {
       if (k) map[k] = v;
     }
   }
+  map.MODELO_GEMINI = resolveGeminiModel(map.MODELO_GEMINI);
   return map;
 }
 
@@ -148,13 +163,18 @@ function ensureFolderStructure(ss) {
   var historico = resolveSub(config.PASTA_HISTORICO_ID, FOLDER_NAMES.HISTORICO);
   var revisar = resolveSub(config.PASTA_REVISAR_ID, FOLDER_NAMES.REVISAR);
 
-  setConfigKeys(ss, {
+  var folderUpdates = {
     PASTA_RAIZ_ID: rootFolder.getId(),
     PASTA_ENTRADA_ID: entrada.getId(),
     PASTA_LOTE_ID: lote.getId(),
     PASTA_HISTORICO_ID: historico.getId(),
     PASTA_REVISAR_ID: revisar.getId(),
-  });
+  };
+  var rawSavedModel = getRawConfigValue(ss, 'MODELO_GEMINI');
+  if (!rawSavedModel || rawSavedModel !== config.MODELO_GEMINI) {
+    folderUpdates.MODELO_GEMINI = config.MODELO_GEMINI;
+  }
+  setConfigKeys(ss, folderUpdates);
 
   return {
     root: rootFolder,
@@ -647,7 +667,7 @@ function countInboxPending(entradaFolder) {
   var files = entradaFolder.getFiles();
   while (files.hasNext()) {
     var f = files.next();
-    if (!f.isTrashed() && SUPPORTED_MIME_TYPES[String(f.getMimeType()).toLowerCase()]) {
+    if (!f.isTrashed() && resolveSupportedMimeType(f.getName(), f.getMimeType())) {
       count++;
     }
   }
@@ -667,11 +687,12 @@ function ingestBlob(ss, folders, config, labs, currentItems, historyFingerprints
     termos: config.EMPRESA_TERMOS,
   };
 
+  var defaultModel = typeof DEFAULT_GEMINI_MODEL !== 'undefined' ? DEFAULT_GEMINI_MODEL : 'gemini-3.5-flash-lite';
   var aiData = analyzeReceiptWithGemini(
     base64Data,
     mimeType,
     apiKey,
-    config.MODELO_GEMINI || 'gemini-2.5-flash',
+    config.MODELO_GEMINI || defaultModel,
     companyConfig,
     labs
   );
@@ -761,9 +782,11 @@ function handleUploadAndAnalyze(ss, payload) {
   if (!payload || !payload.base64Data || !payload.mimeType) {
     throw new Error('Arquivo inválido para análise.');
   }
-  var mimeType = String(payload.mimeType).toLowerCase();
-  if (!SUPPORTED_MIME_TYPES[mimeType]) {
-    throw new Error('Formato não suportado: ' + mimeType);
+  var fileName = payload.fileName || 'comprovante';
+  var rawMime = String(payload.mimeType || '').toLowerCase();
+  var mimeType = resolveSupportedMimeType(fileName, rawMime);
+  if (!mimeType) {
+    throw new Error('Formato não suportado: ' + (rawMime || fileName));
   }
   var bytes = Utilities.base64Decode(payload.base64Data);
   if (bytes.length > MAX_UPLOAD_BYTES) {
@@ -776,7 +799,6 @@ function handleUploadAndAnalyze(ss, payload) {
   var items = readCurrentItems(ss, true);
   var hist = readHistoryAndFingerprints(ss);
 
-  var fileName = payload.fileName || 'comprovante';
   var blob = Utilities.newBlob(bytes, mimeType, fileName);
   var newItem = ingestBlob(ss, folders, config, labs, items, hist.fingerprints, blob, fileName, mimeType);
   items.push(newItem);
@@ -810,18 +832,23 @@ function handleProcessInbox(ss) {
   var processed = [];
   var errors = [];
   var count = 0;
+  var defaultModel = typeof DEFAULT_GEMINI_MODEL !== 'undefined' ? DEFAULT_GEMINI_MODEL : 'gemini-3.5-flash-lite';
 
   for (var i = 0; i < candidates.length && count < MAX_INBOX_BATCH; i++) {
     var file = candidates[i];
-    var mime = String(file.getMimeType() || '').toLowerCase();
+    var rawMime = String(file.getMimeType() || '').toLowerCase();
+    var mime = resolveSupportedMimeType(file.getName(), rawMime);
     var size = file.getSize();
 
-    if (!SUPPORTED_MIME_TYPES[mime] || size > MAX_INBOX_BYTES) {
+    if (!mime || size > MAX_INBOX_BYTES) {
       file.moveTo(folders.revisar);
-      errors.push({ fileName: file.getName(), reason: !SUPPORTED_MIME_TYPES[mime] ? 'Formato não suportado' : 'Arquivo > 15 MB' });
+      errors.push({ fileName: file.getName(), reason: !mime ? 'Formato não suportado (' + rawMime + ')' : 'Arquivo > 15 MB' });
       continue;
     }
 
+    if (count > 0) {
+      Utilities.sleep(1000);
+    }
     count++;
     try {
       var blob = file.getBlob();
@@ -835,7 +862,7 @@ function handleProcessInbox(ss) {
         base64Data,
         mime,
         apiKey,
-        config.MODELO_GEMINI || 'gemini-2.5-flash',
+        config.MODELO_GEMINI || defaultModel,
         companyConfig,
         labs
       );
@@ -894,7 +921,9 @@ function handleProcessInbox(ss) {
       processed.push(createdItem);
     } catch (err) {
       // Transient Gemini error keeps file in Entrada for retry unless payload is permanently unparseable
-      errors.push({ fileName: file.getName(), reason: String(err.message || err) });
+      var errMsg = String(err && err.message ? err.message : err);
+      console.error('[processInbox] ' + file.getName() + ': ' + errMsg);
+      errors.push({ fileName: file.getName(), reason: errMsg });
     }
   }
 
@@ -1171,6 +1200,9 @@ function handleSaveConfig(ss, payload) {
       updates[k] = String(payload.config[k]);
     }
   }
+  if (updates.MODELO_GEMINI !== undefined) {
+    updates.MODELO_GEMINI = resolveGeminiModel(updates.MODELO_GEMINI);
+  }
   setConfigKeys(ss, updates);
   var items = readCurrentItems(ss, true);
   writeCurrentItems(ss, items);
@@ -1180,20 +1212,43 @@ function handleSaveConfig(ss, payload) {
 function processarEntradaManual() {
   var ss = getSpreadsheet();
   var res = handleProcessInbox(ss);
-  SpreadsheetApp.getUi().alert(
+  var msg =
     'Processamento concluído!\n\nProcessados: ' +
-      res.processed.length +
-      '\nErros: ' +
-      res.errors.length +
-      '\nRestantes na Entrada: ' +
-      res.remaining
-  );
+    res.processed.length +
+    '\nErros: ' +
+    res.errors.length +
+    '\nRestantes na Entrada: ' +
+    res.remaining;
+  if (res.errors && res.errors.length > 0) {
+    msg += '\n\nDetalhes dos erros:';
+    var limit = Math.min(3, res.errors.length);
+    for (var i = 0; i < limit; i++) {
+      msg += '\n- ' + res.errors[i].fileName + ': ' + res.errors[i].reason;
+    }
+  }
+  SpreadsheetApp.getUi().alert(msg);
 }
 
 function reordenarPlanilhaManual() {
   var ss = getSpreadsheet();
   var res = handleReorderItems(ss, {});
   SpreadsheetApp.getUi().alert('Recibos renumerados e arquivos sincronizados (' + res.items.length + ' itens).');
+}
+
+function testarGeminiManual() {
+  var ss = getSpreadsheet();
+  var config = getConfigMap(ss);
+  var apiKey = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
+  try {
+    var res = testGeminiConnection(apiKey, config.MODELO_GEMINI);
+    SpreadsheetApp.getUi().alert(
+      'Conexão com a API Gemini funcionando!\n\nModelo ativo: ' + res.model
+    );
+  } catch (err) {
+    SpreadsheetApp.getUi().alert(
+      'Falha ao testar a API Gemini:\n\n' + (err && err.message ? err.message : String(err))
+    );
+  }
 }
 
 function jsonOutput(obj) {
@@ -1240,6 +1295,12 @@ function doPost(e) {
           revisarUrl: foldersPing.revisar.getUrl(),
         },
       });
+    }
+
+    if (action === 'testGemini') {
+      var cfgTest = getConfigMap(ss);
+      var keyTest = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
+      return jsonOutput(testGeminiConnection(keyTest, payload.model || cfgTest.MODELO_GEMINI));
     }
 
     if (action === 'getReceiptFile') {

@@ -139,3 +139,60 @@ export function decodeConnectHash(hash: string): ApiCredentials | null {
 export function hasBlockingDuplicates(items: ReceiptItem[]): boolean {
   return items.some((it) => it.status === 'DUPLICADO?');
 }
+
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+
+export const AVAILABLE_GEMINI_MODELS = [
+  { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite (Recomendado / Gratuito)' },
+  { id: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash (Gratuito)' },
+  { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash (Gratuito)' },
+] as const;
+
+const DEPRECATED_MODEL_MAP: Record<string, string> = {
+  'gemini-2.5-flash': 'gemini-3.5-flash-lite',
+  'gemini-2.5-flash-lite': 'gemini-3.5-flash-lite',
+  'gemini-2.5-flash-preview-05-20': 'gemini-3.5-flash-lite',
+  'gemini-2.0-flash': 'gemini-3.5-flash-lite',
+  'gemini-2.0-flash-exp': 'gemini-3.5-flash-lite',
+  'gemini-1.5-flash': 'gemini-3.5-flash-lite',
+  'gemini-1.5-pro': 'gemini-3.5-flash-lite',
+  'gemini-2.5-pro': 'gemini-3.8-flash',
+  'gemini-3.5-flash': 'gemini-3.6-flash',
+};
+
+export function getMigratedGeminiModel(model?: string): string | null {
+  const cleaned = String(model || '')
+    .trim()
+    .replace(/^models\//i, '')
+    .toLowerCase();
+  if (!cleaned) return null;
+  return DEPRECATED_MODEL_MAP[cleaned] ?? null;
+}
+
+export function summarizeInboxResult(
+  totalProcessed: number,
+  errors: Array<{ fileName: string; reason: string }>
+): { message: string; isError: boolean } {
+  if (totalProcessed === 0 && errors.length > 0) {
+    return {
+      isError: true,
+      message: `Não foi possível analisar os arquivos (${errors.length} erro(s)): ${errors[0].reason}`,
+    };
+  }
+  if (totalProcessed > 0 && errors.length > 0) {
+    return {
+      isError: true,
+      message: `${totalProcessed} recibo(s) processado(s), mas ${errors.length} falharam: ${errors[0].reason}`,
+    };
+  }
+  if (totalProcessed === 0) {
+    return {
+      isError: false,
+      message: 'Nenhum arquivo compatível encontrado na pasta 01 - Entrada.',
+    };
+  }
+  return {
+    isError: false,
+    message: `${totalProcessed} recibo(s) da pasta 01 - Entrada processados e movidos para o lote!`,
+  };
+}

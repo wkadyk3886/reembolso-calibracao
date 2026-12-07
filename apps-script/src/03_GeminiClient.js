@@ -1,5 +1,55 @@
 /* eslint-disable no-var */
 
+var DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+
+var DEPRECATED_GEMINI_MODELS = {
+  'gemini-2.5-flash': 'gemini-3.5-flash-lite',
+  'gemini-2.5-flash-lite': 'gemini-3.5-flash-lite',
+  'gemini-2.5-flash-preview-05-20': 'gemini-3.5-flash-lite',
+  'gemini-2.5-pro': 'gemini-3.8-flash',
+  'gemini-2.0-flash': 'gemini-3.5-flash-lite',
+  'gemini-2.0-flash-exp': 'gemini-3.5-flash-lite',
+  'gemini-1.5-flash': 'gemini-3.5-flash-lite',
+  'gemini-1.5-pro': 'gemini-3.6-flash',
+  'gemini-3.5-flash': 'gemini-3.6-flash',
+};
+
+var GEMINI_FALLBACK_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.6-flash',
+  'gemini-3.8-flash',
+];
+
+function padTwoDigits(n) {
+  return n < 10 ? '0' + n : String(n);
+}
+
+function resolveGeminiModel(requestedModel) {
+  var cleaned = String(requestedModel || '')
+    .trim()
+    .replace(/^models\//i, '');
+  if (!cleaned) {
+    return DEFAULT_GEMINI_MODEL;
+  }
+  var lower = cleaned.toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(DEPRECATED_GEMINI_MODELS, lower)) {
+    return DEPRECATED_GEMINI_MODELS[lower];
+  }
+  return cleaned;
+}
+
+function buildGeminiCandidateModels(requestedModel) {
+  var primary = resolveGeminiModel(requestedModel);
+  var list = [primary];
+  for (var i = 0; i < GEMINI_FALLBACK_MODELS.length; i++) {
+    var fb = GEMINI_FALLBACK_MODELS[i];
+    if (list.indexOf(fb) === -1) {
+      list.push(fb);
+    }
+  }
+  return list;
+}
+
 function stripMarkdownJson(rawText) {
   var s = String(rawText || '').trim();
   s = s.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
@@ -12,9 +62,9 @@ function buildGeminiPrompt(companyConfig, labs) {
   var todayIso =
     currentYear +
     '-' +
-    String(now.getMonth() + 1).padStart(2, '0') +
+    padTwoDigits(now.getMonth() + 1) +
     '-' +
-    String(now.getDate()).padStart(2, '0');
+    padTwoDigits(now.getDate());
 
   var labsSummary = [];
   for (var i = 0; i < labs.length; i++) {
@@ -98,25 +148,15 @@ function getGeminiResponseSchema() {
   };
 }
 
-function analyzeReceiptWithGemini(base64Data, mimeType, apiKey, model, companyConfig, labs) {
-  if (!apiKey) {
-    throw new Error('GEMINI_API_KEY não configurada nas Propriedades do Script.');
-  }
-
-  var activeModel = model || 'gemini-2.5-flash';
-  var endpoint =
-    'https://generativelanguage.googleapis.com/v1beta/models/' +
-    encodeURIComponent(activeModel) +
-    ':generateContent?key=' +
-    encodeURIComponent(apiKey);
-
-  var payload = {
+function buildGeminiRequestPayload(base64Data, mimeType, companyConfig, labs) {
+  return {
     contents: [
       {
+        role: 'user',
         parts: [
           {
-            inline_data: {
-              mime_type: mimeType,
+            inlineData: {
+              mimeType: mimeType,
               data: base64Data,
             },
           },
@@ -127,64 +167,174 @@ function analyzeReceiptWithGemini(base64Data, mimeType, apiKey, model, companyCo
       },
     ],
     generationConfig: {
-      temperature: 0.1,
-      response_mime_type: 'application/json',
-      response_schema: getGeminiResponseSchema(),
+      responseMimeType: 'application/json',
+      responseSchema: getGeminiResponseSchema(),
     },
   };
+}
 
+function extractTextFromGeminiResponse(parsedBody) {
+  var candidate = parsedBody && parsedBody.candidates && parsedBody.candidates[0];
+  var parts = candidate && candidate.content && candidate.content.parts;
+  var collected = [];
+
+  if (parts && parts.length) {
+    for (var i = 0; i < parts.length; i++) {
+      var part = parts[i];
+      if (!part || part.thought === true) continue;
+      if (part.text && String(part.text).trim()) {
+        collected.push(String(part.text).trim());
+      }
+    }
+  }
+
+  if (collected.length === 1) {
+    return collected[0];
+  }
+  if (collected.length > 1) {
+    for (var j = collected.length - 1; j >= 0; j--) {
+      if (collected[j].indexOf('{') !== -1) {
+        return collected[j];
+      }
+    }
+    return collected.join('\n');
+  }
+
+  var finishReason = candidate && candidate.finishReason ? candidate.finishReason : '';
+  var blockReason =
+    parsedBody && parsedBody.promptFeedback && parsedBody.promptFeedback.blockReason
+      ? parsedBody.promptFeedback.blockReason
+      : '';
+  var details = [];
+  if (finishReason) details.push('finishReason=' + finishReason);
+  if (blockReason) details.push('blockReason=' + blockReason);
+  throw new Error(
+    'Gemini retornou resposta vazia' + (details.length ? ' (' + details.join(', ') + ')' : '') + '.'
+  );
+}
+
+function parseGeminiErrorMessage(status, bodyText) {
+  var detail = '';
+  try {
+    var parsed = JSON.parse(String(bodyText || ''));
+    if (parsed && parsed.error && parsed.error.message) {
+      detail = String(parsed.error.message);
+    }
+  } catch (e) {
+    // not JSON, fallback to raw text
+  }
+  if (!detail) {
+    detail = String(bodyText || '').replace(/\s+/g, ' ').trim();
+  }
+  return 'Erro na API Gemini (' + status + '): ' + detail.slice(0, 260);
+}
+
+function callGeminiGenerateContent(candidateModels, apiKey, payload) {
   var options = {
     method: 'post',
     contentType: 'application/json',
+    headers: {
+      'x-goog-api-key': apiKey,
+    },
     payload: JSON.stringify(payload),
     muteHttpExceptions: true,
   };
 
-  var maxAttempts = 3;
-  var delays = [1500, 3000];
   var lastError = null;
+  var maxAttemptsPerModel = 2;
 
-  for (var attempt = 0; attempt < maxAttempts; attempt++) {
-    var response = UrlFetchApp.fetch(endpoint, options);
-    var status = response.getResponseCode();
-    var bodyText = response.getContentText();
+  for (var m = 0; m < candidateModels.length; m++) {
+    var candidateModel = candidateModels[m];
+    var endpoint =
+      'https://generativelanguage.googleapis.com/v1beta/models/' +
+      encodeURIComponent(candidateModel) +
+      ':generateContent';
 
-    if (status >= 200 && status < 300) {
-      var parsedBody = JSON.parse(bodyText);
-      var textOut =
-        parsedBody &&
-        parsedBody.candidates &&
-        parsedBody.candidates[0] &&
-        parsedBody.candidates[0].content &&
-        parsedBody.candidates[0].content.parts &&
-        parsedBody.candidates[0].content.parts[0] &&
-        parsedBody.candidates[0].content.parts[0].text;
+    for (var attempt = 0; attempt < maxAttemptsPerModel; attempt++) {
+      var response = UrlFetchApp.fetch(endpoint, options);
+      var status = response.getResponseCode();
+      var bodyText = response.getContentText();
 
-      if (!textOut) {
-        throw new Error('Gemini retornou resposta vazia.');
+      if (status >= 200 && status < 300) {
+        var parsedBody = JSON.parse(bodyText);
+        var textOut = extractTextFromGeminiResponse(parsedBody);
+        return {
+          model: candidateModel,
+          text: textOut,
+        };
       }
 
-      var cleanJson = stripMarkdownJson(textOut);
-      return JSON.parse(cleanJson);
-    }
+      lastError = new Error(parseGeminiErrorMessage(status, bodyText));
 
-    lastError = new Error('Erro na API Gemini (' + status + '): ' + bodyText.slice(0, 300));
-    var isTransient = status === 429 || status === 500 || status === 503;
-    if (isTransient && attempt < maxAttempts - 1) {
-      Utilities.sleep(delays[attempt]);
-      continue;
+      if (status === 404) {
+        // Model retired / unavailable for key -> fall through immediately to next candidate model
+        break;
+      }
+
+      var isTransient = status === 429 || status === 500 || status === 503;
+      if (isTransient) {
+        if (attempt < maxAttemptsPerModel - 1) {
+          Utilities.sleep(2500);
+          continue;
+        }
+        // Exhausted retries on this model -> try next fallback model
+        break;
+      }
+
+      // Non-retryable client/auth error (400, 401, 403)
+      throw lastError;
     }
-    throw lastError;
   }
 
   throw lastError || new Error('Falha ao consultar API Gemini.');
 }
 
+function analyzeReceiptWithGemini(base64Data, mimeType, apiKey, model, companyConfig, labs) {
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY não configurada nas Propriedades do Script.');
+  }
+
+  var candidateModels = buildGeminiCandidateModels(model);
+  var payload = buildGeminiRequestPayload(base64Data, mimeType, companyConfig, labs);
+  var res = callGeminiGenerateContent(candidateModels, apiKey, payload);
+  var cleanJson = stripMarkdownJson(res.text);
+  return JSON.parse(cleanJson);
+}
+
+function testGeminiConnection(apiKey, model) {
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY não configurada nas Propriedades do Script.');
+  }
+  var candidateModels = buildGeminiCandidateModels(model);
+  var payload = {
+    contents: [
+      {
+        role: 'user',
+        parts: [{ text: 'Responda apenas OK.' }],
+      },
+    ],
+  };
+  var res = callGeminiGenerateContent(candidateModels, apiKey, payload);
+  return {
+    ok: true,
+    model: res.model,
+  };
+}
+
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
+    DEFAULT_GEMINI_MODEL: DEFAULT_GEMINI_MODEL,
+    DEPRECATED_GEMINI_MODELS: DEPRECATED_GEMINI_MODELS,
+    GEMINI_FALLBACK_MODELS: GEMINI_FALLBACK_MODELS,
+    resolveGeminiModel: resolveGeminiModel,
+    buildGeminiCandidateModels: buildGeminiCandidateModels,
     stripMarkdownJson: stripMarkdownJson,
     buildGeminiPrompt: buildGeminiPrompt,
     getGeminiResponseSchema: getGeminiResponseSchema,
+    buildGeminiRequestPayload: buildGeminiRequestPayload,
+    extractTextFromGeminiResponse: extractTextFromGeminiResponse,
+    parseGeminiErrorMessage: parseGeminiErrorMessage,
     analyzeReceiptWithGemini: analyzeReceiptWithGemini,
+    testGeminiConnection: testGeminiConnection,
   };
 }

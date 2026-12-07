@@ -10,21 +10,30 @@ import {
   Link2,
   QrCode,
   RotateCcw,
+  Save,
+  Sparkles,
   Unplug,
   X,
 } from 'lucide-react';
 import { pingApi } from '../domain/apiClient';
-import { encodeConnectHash, formatBRL } from '../domain/formatters';
-import type { ApiCredentials, DriveFolders, HistoryBatch } from '../domain/types';
+import {
+  AVAILABLE_GEMINI_MODELS,
+  DEFAULT_GEMINI_MODEL,
+  encodeConnectHash,
+  formatBRL,
+} from '../domain/formatters';
+import type { ApiCredentials, AppConfigMap, DriveFolders, HistoryBatch } from '../domain/types';
 
 interface SettingsHistoryViewProps {
   creds: ApiCredentials | null;
+  config: AppConfigMap;
   isDemo: boolean;
   spreadsheetUrl: string;
   spreadsheetName: string;
   folders: DriveFolders;
   history: HistoryBatch[];
   onConnect: (creds: ApiCredentials) => Promise<void>;
+  onSaveConfig: (nextConfig: Partial<AppConfigMap>) => Promise<void>;
   onSwitchToDemo: () => void;
   onResetDemo: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
@@ -32,18 +41,22 @@ interface SettingsHistoryViewProps {
 
 export const SettingsHistoryView: React.FC<SettingsHistoryViewProps> = ({
   creds,
+  config,
   isDemo,
   spreadsheetUrl,
   spreadsheetName,
   folders,
   history,
   onConnect,
+  onSaveConfig,
   onSwitchToDemo,
   onResetDemo,
   onNotify,
 }) => {
   const [urlInput, setUrlInput] = useState(creds?.url || '');
   const [tokenInput, setTokenInput] = useState(creds?.token || '');
+  const [selectedModel, setSelectedModel] = useState(config.MODELO_GEMINI || DEFAULT_GEMINI_MODEL);
+  const [savingModel, setSavingModel] = useState(false);
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
   const [pingInfo, setPingInfo] = useState<string | null>(null);
@@ -55,6 +68,10 @@ export const SettingsHistoryView: React.FC<SettingsHistoryViewProps> = ({
     setUrlInput(creds?.url || '');
     setTokenInput(creds?.token || '');
   }, [creds]);
+
+  useEffect(() => {
+    setSelectedModel(config.MODELO_GEMINI || DEFAULT_GEMINI_MODEL);
+  }, [config.MODELO_GEMINI]);
 
   const currentPairUrl = React.useMemo(() => {
     const cleanUrl = urlInput.trim();
@@ -106,6 +123,21 @@ export const SettingsHistoryView: React.FC<SettingsHistoryViewProps> = ({
       setSaving(false);
     }
   };
+
+  const handleSaveModel = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingModel(true);
+    try {
+      await onSaveConfig({ MODELO_GEMINI: selectedModel });
+    } finally {
+      setSavingModel(false);
+    }
+  };
+
+  const presetIds = AVAILABLE_GEMINI_MODELS.map((m) => m.id as string);
+  const modelOptions = presetIds.includes(selectedModel)
+    ? [...AVAILABLE_GEMINI_MODELS]
+    : [...AVAILABLE_GEMINI_MODELS, { id: selectedModel, label: selectedModel }];
 
   return (
     <>
@@ -220,6 +252,53 @@ export const SettingsHistoryView: React.FC<SettingsHistoryViewProps> = ({
             )}
           </div>
         </form>
+
+        {!isDemo && (
+          <form
+            onSubmit={handleSaveModel}
+            style={{
+              marginTop: 6,
+              paddingTop: 14,
+              borderTop: '1px solid var(--border-hairline)',
+              display: 'flex',
+              gap: 10,
+              flexWrap: 'wrap',
+              alignItems: 'flex-end',
+            }}
+          >
+            <div className="field-group" style={{ flex: '1 1 260px' }}>
+              <label
+                className="field-label"
+                htmlFor="select-gemini-model"
+                style={{ display: 'flex', alignItems: 'center', gap: 6 }}
+              >
+                <Sparkles size={14} color="#1D4ED8" />
+                Modelo de IA Gemini
+              </label>
+              <select
+                id="select-gemini-model"
+                className="select"
+                value={selectedModel}
+                onChange={(e) => setSelectedModel(e.target.value)}
+              >
+                {modelOptions.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <button
+              id="btn-save-gemini-model"
+              type="submit"
+              className="btn btn-secondary btn-sm"
+              disabled={savingModel}
+            >
+              <Save size={15} />
+              {savingModel ? 'Salvando...' : 'Salvar Modelo'}
+            </button>
+          </form>
+        )}
 
         {!isDemo && (spreadsheetUrl || folders.rootUrl) && (
           <div

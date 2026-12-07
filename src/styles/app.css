@@ -844,6 +844,8 @@ a:hover {
   border-radius: var(--radius-sm);
   font-size: 0.88rem;
   font-weight: 600;
+  line-height: 1.4;
+  word-break: break-word;
   box-shadow: var(--shadow-md);
   z-index: 80;
   max-width: 420px;

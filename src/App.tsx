@@ -15,12 +15,32 @@ import {
   updateRemoteItem,
   uploadAndAnalyzeReceipt,
 } from './domain/apiClient';
-import { decodeConnectHash, formatBRL, padReceiptNum } from './domain/formatters';
+import {
+  decodeConnectHash,
+  formatBRL,
+  getMigratedGeminiModel,
+  padReceiptNum,
+  summarizeInboxResult,
+} from './domain/formatters';
 import { prepareFileForUpload } from './domain/imageCompressor';
 import { loadDemoState, resetDemoState, saveDemoState } from './domain/localDemoStore';
 import type { ApiCredentials, AppConfigMap, AppRemoteState, Laboratory, ReceiptItem } from './domain/types';
 
 const CREDS_STORAGE_KEY = 'reembolso_calibracao_creds_v1';
+
+async function migrateModelIfNeeded(
+  activeCreds: ApiCredentials,
+  remote: AppRemoteState
+): Promise<AppRemoteState> {
+  const migratedModel = getMigratedGeminiModel(remote.config?.MODELO_GEMINI);
+  if (!migratedModel) return remote;
+  try {
+    const updatedCfg = await saveRemoteConfig(activeCreds, { MODELO_GEMINI: migratedModel });
+    return { ...remote, config: updatedCfg };
+  } catch {
+    return remote;
+  }
+}
 
 function loadStoredCreds(): ApiCredentials | null {
   try {
@@ -68,6 +88,7 @@ export const App: React.FC = () => {
     total: number;
     fileName: string;
   } | null>(null);
+  const [inboxErrors, setInboxErrors] = useState<Array<{ fileName: string; reason: string }>>([]);
   const [toast, setToast] = useState<{ msg: string; isError?: boolean } | null>(null);
 
   const debounceTimersRef = useRef<Record<string, number>>({});
@@ -79,7 +100,8 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (!toast) return;
-    const t = window.setTimeout(() => setToast(null), 4200);
+    const durationMs = toast.isError ? 8500 : 4200;
+    const t = window.setTimeout(() => setToast(null), durationMs);
     return () => window.clearTimeout(t);
   }, [toast]);
 
@@ -88,7 +110,8 @@ export const App: React.FC = () => {
       setIsSyncing(true);
       try {
         const remote = await fetchRemoteState(activeCreds);
-        setState(remote);
+        const healedRemote = await migrateModelIfNeeded(activeCreds, remote);
+        setState(healedRemote);
         if (!silent) notify('Sincronizado com o Google Drive e Planilha!');
       } catch (err) {
         notify(err instanceof Error ? err.message : 'Falha ao sincronizar.', true);
@@ -111,11 +134,12 @@ export const App: React.FC = () => {
     setIsSyncing(true);
     try {
       const remote = await fetchRemoteState(newCreds);
+      const healedRemote = await migrateModelIfNeeded(newCreds, remote);
       saveStoredCreds(newCreds);
       setCreds(newCreds);
-      setState(remote);
+      setState(healedRemote);
       setActiveTab('lote');
-      notify('Conectado com sucesso à planilha "' + remote.spreadsheetName + '"!');
+      notify('Conectado com sucesso à planilha "' + healedRemote.spreadsheetName + '"!');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Erro ao conectar.', true);
       throw err;
@@ -201,14 +225,19 @@ export const App: React.FC = () => {
   const handleProcessInbox = async () => {
     if (isDemo || !creds) return;
     setIsBusy(true);
+    setInboxErrors([]);
     try {
       let remaining = 1;
       let totalProcessed = 0;
       let latestItems = state.items;
+      const allErrors: Array<{ fileName: string; reason: string }> = [];
 
       while (remaining > 0) {
         const res = await processDriveInbox(creds);
         totalProcessed += res.processed.length;
+        if (res.errors && res.errors.length > 0) {
+          allErrors.push(...res.errors);
+        }
         latestItems = res.items;
         remaining = res.remaining;
         setState((prev) => ({
@@ -219,9 +248,13 @@ export const App: React.FC = () => {
         if (res.processed.length === 0 && remaining > 0) break;
       }
 
-      notify(`${totalProcessed} recibo(s) da pasta 01 - Entrada processados e movidos para o lote!`);
+      setInboxErrors(allErrors);
+      const summary = summarizeInboxResult(totalProcessed, allErrors);
+      notify(summary.message, summary.isError);
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Erro ao processar pasta Entrada.', true);
+      const msg = err instanceof Error ? err.message : 'Erro ao processar pasta Entrada.';
+      setInboxErrors([{ fileName: 'Pasta 01 - Entrada', reason: msg }]);
+      notify(msg, true);
     } finally {
       setIsBusy(false);
     }
@@ -443,7 +476,7 @@ export const App: React.FC = () => {
     try {
       const syncedCfg = await saveRemoteConfig(creds, nextCfg);
       setState((prev) => ({ ...prev, config: syncedCfg }));
-      notify('Configurações da empresa atualizadas na Planilha!');
+      notify('Configurações atualizadas na Planilha!');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Erro ao salvar configurações.', true);
     } finally {
@@ -469,11 +502,13 @@ export const App: React.FC = () => {
           labs={state.labs}
           inboxPendingCount={state.inboxPendingCount}
           inboxFolderUrl={state.folders.entradaUrl}
+          inboxErrors={inboxErrors}
           isDemo={isDemo}
           isBusy={isBusy || isSyncing}
           uploadProgress={uploadProgress}
           onUploadFiles={handleUploadFiles}
           onProcessInbox={handleProcessInbox}
+          onClearInboxErrors={() => setInboxErrors([])}
           onUpdateItem={handleUpdateItem}
           onDeleteItem={handleDeleteItem}
           onMoveItem={handleMoveItem}
@@ -510,12 +545,14 @@ export const App: React.FC = () => {
       {activeTab === 'config' && (
         <SettingsHistoryView
           creds={creds}
+          config={state.config}
           isDemo={isDemo}
           spreadsheetUrl={state.spreadsheetUrl}
           spreadsheetName={state.spreadsheetName}
           folders={state.folders}
           history={state.history}
           onConnect={handleConnect}
+          onSaveConfig={handleSaveConfig}
           onSwitchToDemo={handleSwitchToDemo}
           onResetDemo={handleResetDemo}
           onNotify={notify}

@@ -153,4 +153,16 @@ describe('02_ReceiptLogic', () => {
     expect(edited.item.servico).toBe('99 MOTO');
     expect(edited.item.valor).toBe(24.5);
   });
+
+  it('resolves supported MIME types reliably including extensionless Drive files and octet-stream fallback', () => {
+    expect(logic.resolveSupportedMimeType('Receipt_26Nov2026_121140', 'application/pdf')).toBe(
+      'application/pdf'
+    );
+    expect(logic.resolveSupportedMimeType('comprovante.PDF', 'application/octet-stream')).toBe(
+      'application/pdf'
+    );
+    expect(logic.resolveSupportedMimeType('print.jpg', '')).toBe('image/jpeg');
+    expect(logic.resolveSupportedMimeType('foto.PNG', 'image/png')).toBe('image/png');
+    expect(logic.resolveSupportedMimeType('notas.txt', 'text/plain')).toBe('');
+  });
 });
