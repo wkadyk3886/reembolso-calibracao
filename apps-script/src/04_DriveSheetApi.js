@@ -1,0 +1,1290 @@
+/* eslint-disable no-var */
+
+var SHEET_NAMES = {
+  ATUAL: 'Reembolso Atual',
+  LABS: 'Laboratórios',
+  HISTORICO: 'Histórico',
+  CONFIG: 'Configurações',
+};
+
+var FOLDER_NAMES = {
+  ENTRADA: '01 - Entrada',
+  LOTE: '02 - Lote Atual',
+  HISTORICO: '03 - Histórico Enviados',
+  REVISAR: '99 - Revisar',
+};
+
+var SUPPORTED_MIME_TYPES = {
+  'application/pdf': true,
+  'image/png': true,
+  'image/jpeg': true,
+  'image/jpg': true,
+  'image/webp': true,
+  'image/heic': true,
+  'image/heif': true,
+};
+
+var MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+var MAX_INBOX_BYTES = 15 * 1024 * 1024;
+var MAX_INBOX_BATCH = 8;
+
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu('Reembolso Calibração')
+    .addItem('1. Configuração Inicial', 'configurarSistema')
+    .addItem('2. Ver URL e Token para o App', 'mostrarCredenciais')
+    .addItem('3. Atualizar Chave API Gemini', 'configurarChaveGemini')
+    .addSeparator()
+    .addItem('4. Processar Pasta Entrada', 'processarEntradaManual')
+    .addItem('5. Reordenar e Renomear Recibos', 'reordenarPlanilhaManual')
+    .addToUi();
+}
+
+function getSpreadsheet() {
+  return SpreadsheetApp.getActiveSpreadsheet();
+}
+
+function ensureSheet(ss, name, headers) {
+  var sheet = ss.getSheetByName(name);
+  if (!sheet) {
+    sheet = ss.insertSheet(name);
+    if (headers && headers.length) {
+      sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+    }
+  }
+  return sheet;
+}
+
+function getConfigMap(ss) {
+  var sheet = ensureSheet(ss, SHEET_NAMES.CONFIG, ['Chave', 'Valor']);
+  var lastRow = sheet.getLastRow();
+  var map = {
+    EMPRESA_NOME: 'EMPRESA',
+    EMPRESA_ENDERECO: '',
+    EMPRESA_TERMOS: '',
+    MODELO_GEMINI: 'gemini-2.5-flash',
+    PREFIXO_RECIBO: 'recibo ',
+    PASTA_RAIZ_ID: '',
+    PASTA_ENTRADA_ID: '',
+    PASTA_LOTE_ID: '',
+    PASTA_HISTORICO_ID: '',
+    PASTA_REVISAR_ID: '',
+  };
+
+  if (lastRow >= 2) {
+    var rows = sheet.getRange(2, 1, lastRow - 1, 2).getValues();
+    for (var i = 0; i < rows.length; i++) {
+      var k = String(rows[i][0] || '').trim();
+      var v = String(rows[i][1] || '').trim();
+      if (k) map[k] = v;
+    }
+  }
+  return map;
+}
+
+function setConfigKeys(ss, updates) {
+  var sheet = ensureSheet(ss, SHEET_NAMES.CONFIG, ['Chave', 'Valor']);
+  var lastRow = sheet.getLastRow();
+  var keyToRow = {};
+  if (lastRow >= 2) {
+    var rows = sheet.getRange(2, 1, lastRow - 1, 2).getValues();
+    for (var i = 0; i < rows.length; i++) {
+      var k = String(rows[i][0] || '').trim();
+      if (k) keyToRow[k] = i + 2;
+    }
+  }
+
+  for (var key in updates) {
+    if (!Object.prototype.hasOwnProperty.call(updates, key)) continue;
+    var val = updates[key] !== undefined && updates[key] !== null ? String(updates[key]) : '';
+    if (keyToRow[key]) {
+      sheet.getRange(keyToRow[key], 2).setValue(val);
+    } else {
+      sheet.appendRow([key, val]);
+    }
+  }
+}
+
+function getOrCreateSubfolder(parentFolder, name) {
+  var iter = parentFolder.getFoldersByName(name);
+  if (iter.hasNext()) {
+    return iter.next();
+  }
+  return parentFolder.createFolder(name);
+}
+
+function ensureFolderStructure(ss) {
+  var config = getConfigMap(ss);
+  var ssFile = DriveApp.getFileById(ss.getId());
+  var rootFolder = null;
+
+  if (config.PASTA_RAIZ_ID) {
+    try {
+      rootFolder = DriveApp.getFolderById(config.PASTA_RAIZ_ID);
+    } catch (e) {
+      rootFolder = null;
+    }
+  }
+
+  if (!rootFolder) {
+    var parents = ssFile.getParents();
+    rootFolder = parents.hasNext() ? parents.next() : DriveApp.getRootFolder();
+  }
+
+  var resolveSub = function (savedId, name) {
+    if (savedId) {
+      try {
+        var f = DriveApp.getFolderById(savedId);
+        if (!f.isTrashed()) return f;
+      } catch (e) {
+        // fallback below
+      }
+    }
+    return getOrCreateSubfolder(rootFolder, name);
+  };
+
+  var entrada = resolveSub(config.PASTA_ENTRADA_ID, FOLDER_NAMES.ENTRADA);
+  var lote = resolveSub(config.PASTA_LOTE_ID, FOLDER_NAMES.LOTE);
+  var historico = resolveSub(config.PASTA_HISTORICO_ID, FOLDER_NAMES.HISTORICO);
+  var revisar = resolveSub(config.PASTA_REVISAR_ID, FOLDER_NAMES.REVISAR);
+
+  setConfigKeys(ss, {
+    PASTA_RAIZ_ID: rootFolder.getId(),
+    PASTA_ENTRADA_ID: entrada.getId(),
+    PASTA_LOTE_ID: lote.getId(),
+    PASTA_HISTORICO_ID: historico.getId(),
+    PASTA_REVISAR_ID: revisar.getId(),
+  });
+
+  return {
+    root: rootFolder,
+    entrada: entrada,
+    lote: lote,
+    historico: historico,
+    revisar: revisar,
+  };
+}
+
+function getOrCreateApiToken() {
+  var props = PropertiesService.getScriptProperties();
+  var token = props.getProperty('API_SECRET_TOKEN');
+  if (!token) {
+    token = Utilities.getUuid().replace(/-/g, '');
+    props.setProperty('API_SECRET_TOKEN', token);
+  }
+  return token;
+}
+
+function configurarSistema() {
+  var ss = getSpreadsheet();
+  var folders = ensureFolderStructure(ss);
+  var token = getOrCreateApiToken();
+  var props = PropertiesService.getScriptProperties();
+  var existingKey = props.getProperty('GEMINI_API_KEY') || '';
+
+  ensureLabsSheet(ss);
+  ensureHistorySheet(ss);
+
+  var ui = SpreadsheetApp.getUi();
+  var promptMsg =
+    'Pastas verificadas em "' +
+    folders.root.getName() +
+    '"!\n\n' +
+    (existingKey
+      ? 'Uma Chave API Gemini já está salva. Cole uma nova para substituir ou deixe em branco para manter a atual:'
+      : 'Cole sua Chave API do Google Gemini (obtida gratuitamente em aistudio.google.com):');
+
+  var resp = ui.prompt('Configuração Inicial — Chave Gemini', promptMsg, ui.ButtonSet.OK_CANCEL);
+  if (resp.getSelectedButton() === ui.Button.OK) {
+    var entered = String(resp.getResponseText() || '').trim();
+    if (entered) {
+      props.setProperty('GEMINI_API_KEY', entered);
+    }
+  }
+
+  mostrarCredenciais();
+}
+
+function configurarChaveGemini() {
+  var ui = SpreadsheetApp.getUi();
+  var props = PropertiesService.getScriptProperties();
+  var resp = ui.prompt(
+    'Atualizar Chave API Gemini',
+    'Cole sua chave da API Gemini (Google AI Studio):',
+    ui.ButtonSet.OK_CANCEL
+  );
+  if (resp.getSelectedButton() === ui.Button.OK) {
+    var key = String(resp.getResponseText() || '').trim();
+    if (key) {
+      props.setProperty('GEMINI_API_KEY', key);
+      ui.alert('Chave API Gemini salva com segurança nas Propriedades do Script!');
+    }
+  }
+}
+
+function mostrarCredenciais() {
+  var token = getOrCreateApiToken();
+  var serviceUrl = '';
+  try {
+    serviceUrl = ScriptApp.getService().getUrl() || '';
+  } catch (e) {
+    serviceUrl = '';
+  }
+  var hasGemini = Boolean(PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY'));
+
+  var html =
+    '<div style="font-family: Arial, sans-serif; padding: 12px; color: #0f172a; line-height: 1.5;">' +
+    '<h3 style="margin-top:0; color:#1d4ed8;">Credenciais do Aplicativo PWA</h3>' +
+    '<p><strong>Status Chave Gemini:</strong> ' +
+    (hasGemini ? '<span style="color:#15803d;">Configurada ✓</span>' : '<span style="color:#b45309;">Pendente (use menu 3)</span>') +
+    '</p>' +
+    '<p><strong>Token Secreto da API:</strong><br>' +
+    '<input type="text" readonly value="' +
+    token +
+    '" onclick="this.select()" style="width:100%; padding:8px; font-family:monospace; background:#f1f5f9; border:1px solid #cbd5e1; border-radius:6px;" /></p>' +
+    '<p><strong>URL do App da Web (Apps Script):</strong><br>' +
+    (serviceUrl
+      ? '<input type="text" readonly value="' +
+        serviceUrl +
+        '" onclick="this.select()" style="width:100%; padding:8px; font-family:monospace; background:#f1f5f9; border:1px solid #cbd5e1; border-radius:6px;" />'
+      : '<span style="color:#b45309;">Ainda não implantado. Clique em <b>Implantar → Nova implantação → App da Web</b> ("Executar como: Eu" e "Quem pode acessar: Qualquer pessoa").</span>') +
+    '</p>' +
+    '</div>';
+
+  SpreadsheetApp.getUi().showModalDialog(
+    HtmlService.createHtmlOutput(html).setWidth(500).setHeight(290),
+    'Conexão com o Aplicativo'
+  );
+}
+
+function ensureLabsSheet(ss) {
+  return ensureSheet(ss, SHEET_NAMES.LABS, [
+    'ID',
+    'Nome Planilha',
+    'Apelidos',
+    'Acreditação',
+    'Razão Social',
+    'Endereço',
+    'Termos Endereço',
+    'Telefone',
+    'E-mail',
+    'Contato',
+    'Observações',
+  ]);
+}
+
+function ensureHistorySheet(ss) {
+  return ensureSheet(ss, SHEET_NAMES.HISTORICO, [
+    'ID Lote',
+    'Data Fechamento',
+    'Total Lote',
+    'Qtd Recibos',
+    'Pasta Drive URL',
+    'RECIBO',
+    'Descrição',
+    'empresa',
+    'SERVIÇO',
+    'VALOR',
+    'Data ISO',
+    'Hora',
+    'Fingerprint',
+    'Link Recibo',
+  ]);
+}
+
+function readLabs(ss) {
+  var sheet = ensureLabsSheet(ss);
+  var lastRow = sheet.getLastRow();
+  if (lastRow < 2) return [];
+  var values = sheet.getRange(2, 1, lastRow - 1, 11).getValues();
+  var labs = [];
+  for (var i = 0; i < values.length; i++) {
+    var row = values[i];
+    var nome = String(row[1] || '').trim();
+    if (!nome) continue;
+    labs.push({
+      id: String(row[0] || 'LAB-' + (i + 1)).trim(),
+      nomePlanilha: nome,
+      apelidos: String(row[2] || '').trim(),
+      acreditacao: String(row[3] || '').trim(),
+      razaoSocial: String(row[4] || '').trim(),
+      endereco: String(row[5] || '').trim(),
+      termos: String(row[6] || '').trim(),
+      telefone: String(row[7] || '').trim(),
+      email: String(row[8] || '').trim(),
+      contato: String(row[9] || '').trim(),
+      observacoes: String(row[10] || '').trim(),
+    });
+  }
+  return labs;
+}
+
+function writeLabs(ss, labs) {
+  var sheet = ensureLabsSheet(ss);
+  var lastRow = sheet.getLastRow();
+  if (lastRow >= 2) {
+    sheet.getRange(2, 1, lastRow - 1, 11).clearContent();
+  }
+  if (!labs || labs.length === 0) return;
+
+  var rows = [];
+  for (var i = 0; i < labs.length; i++) {
+    var l = labs[i];
+    rows.push([
+      l.id || 'LAB-' + (i + 1),
+      l.nomePlanilha || '',
+      l.apelidos || '',
+      l.acreditacao || '',
+      l.razaoSocial || '',
+      l.endereco || '',
+      l.termos || '',
+      l.telefone || '',
+      l.email || '',
+      l.contato || '',
+      l.observacoes || '',
+    ]);
+  }
+  sheet.getRange(2, 1, rows.length, 11).setValues(rows);
+}
+
+function readHistoryAndFingerprints(ss) {
+  var sheet = ensureHistorySheet(ss);
+  var lastRow = sheet.getLastRow();
+  if (lastRow < 2) return { batches: [], fingerprints: [] };
+
+  var rows = sheet.getRange(2, 1, lastRow - 1, 14).getValues();
+  var batchesMap = {};
+  var batchesOrder = [];
+  var fingerprints = [];
+
+  for (var i = 0; i < rows.length; i++) {
+    var r = rows[i];
+    var batchId = String(r[0] || '').trim();
+    if (!batchId) continue;
+
+    var fp = String(r[12] || '').trim();
+    if (fp) fingerprints.push(fp);
+
+    if (!batchesMap[batchId]) {
+      batchesMap[batchId] = {
+        id: batchId,
+        dataFechamento: r[1] instanceof Date ? Utilities.formatDate(r[1], Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm') : String(r[1] || ''),
+        total: parseBrazilianCurrency(r[2]),
+        qtdRecibos: parseInt(r[3], 10) || 0,
+        pastaDriveUrl: String(r[4] || ''),
+        itens: [],
+      };
+      batchesOrder.push(batchesMap[batchId]);
+    }
+
+    batchesMap[batchId].itens.push({
+      reciboNum: String(r[5] || ''),
+      descricao: String(r[6] || ''),
+      empresa: String(r[7] || ''),
+      servico: String(r[8] || ''),
+      valor: parseBrazilianCurrency(r[9]),
+      dataIso: r[10] instanceof Date ? Utilities.formatDate(r[10], Session.getScriptTimeZone(), 'yyyy-MM-dd') : String(r[10] || ''),
+      hora: String(r[11] || ''),
+      linkRecibo: String(r[13] || ''),
+    });
+  }
+
+  batchesOrder.reverse();
+  return { batches: batchesOrder, fingerprints: fingerprints };
+}
+
+function ensureAtualHeaders(sheet, companyName) {
+  var headers = [
+    'RECIBO',
+    companyName || 'EMPRESA',
+    'empresa',
+    'SERVIÇO',
+    'VALOR',
+    '',
+    'ID Item',
+    'Tipo',
+    'Data ISO',
+    'Hora',
+    'Equipamentos',
+    'Obs Extra',
+    'Status',
+    'Motivo Revisão',
+    'Origem',
+    'Destino',
+    'ID Arquivo Drive',
+    'Nome Arquivo',
+    'MIME Type',
+    'Link Arquivo',
+    'Snapshot CBI',
+  ];
+  sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+  sheet
+    .getRange(1, 1, 1, 5)
+    .setFontFamily('Arial')
+    .setFontSize(10)
+    .setFontWeight('bold')
+    .setBackground('#FFFFFF')
+    .setFontColor('#000000')
+    .setHorizontalAlignment('center')
+    .setVerticalAlignment('middle')
+    .setBorder(true, true, true, true, true, true, '#000000', SpreadsheetApp.BorderStyle.SOLID);
+  sheet.getRange(1, 2).setHorizontalAlignment('left');
+  sheet
+    .getRange(1, 7, 1, 15)
+    .setFontSize(9)
+    .setFontWeight('bold')
+    .setBackground('#F1F5F9')
+    .setFontColor('#475569');
+}
+
+function readCurrentItems(ss, persistManualEdits) {
+  var config = getConfigMap(ss);
+  var sheet = ensureSheet(ss, SHEET_NAMES.ATUAL, ['RECIBO', config.EMPRESA_NOME, 'empresa', 'SERVIÇO', 'VALOR']);
+  var lastRow = sheet.getLastRow();
+  if (lastRow < 2) return [];
+
+  var numCols = Math.max(21, sheet.getLastColumn());
+  var rows = sheet.getRange(2, 1, lastRow - 1, numCols).getValues();
+  var items = [];
+  var anyChanged = false;
+
+  for (var i = 0; i < rows.length; i++) {
+    var r = rows[i];
+    var colA = String(r[0] || '').trim();
+    var colD = String(r[3] || '').trim().toUpperCase();
+    var itemId = String(r[6] || '').trim();
+
+    if (colD === 'TOTAL' || (!colA && !itemId)) {
+      continue;
+    }
+
+    var rawDataIso = r[8];
+    var dataIsoStr =
+      rawDataIso instanceof Date
+        ? Utilities.formatDate(rawDataIso, Session.getScriptTimeZone(), 'yyyy-MM-dd')
+        : String(rawDataIso || '').trim();
+
+    var stored = {
+      id: itemId || Utilities.getUuid(),
+      reciboNum: formatReceiptNumber(colA || items.length + 1),
+      tipo: String(r[7] || 'ENVIO').trim().toUpperCase() === 'RETIRADA' ? 'RETIRADA' : 'ENVIO',
+      dataIso: dataIsoStr,
+      hora: String(r[9] || '').trim(),
+      equipamentos: String(r[10] || '').trim(),
+      obsExtra: String(r[11] || '').trim(),
+      empresa: String(r[2] || '').trim(),
+      servico: normalizeServiceName(r[3] || 'UBER ENVIOS'),
+      valor: parseBrazilianCurrency(r[4]),
+      status: String(r[12] || 'OK').trim(),
+      motivoRevisao: String(r[13] || '').trim(),
+      origem: String(r[14] || '').trim(),
+      destino: String(r[15] || '').trim(),
+      driveFileId: String(r[16] || '').trim(),
+      nomeArquivo: String(r[17] || '').trim(),
+      mimeType: String(r[18] || '').trim(),
+      driveFileUrl: String(r[19] || '').trim(),
+      snapshotCbi: String(r[20] || '').trim(),
+    };
+
+    var reconciled = reconcileManualSheetEdits(stored, {
+      cbiText: r[1],
+      empresa: r[2],
+      servico: r[3],
+      valor: r[4],
+    });
+
+    if (reconciled.changed) {
+      anyChanged = true;
+    }
+    items.push(reconciled.item);
+  }
+
+  if (anyChanged && persistManualEdits) {
+    writeCurrentItems(ss, items);
+  }
+  return items;
+}
+
+function writeCurrentItems(ss, items) {
+  var config = getConfigMap(ss);
+  var sheet = ensureSheet(ss, SHEET_NAMES.ATUAL, ['RECIBO', config.EMPRESA_NOME, 'empresa', 'SERVIÇO', 'VALOR']);
+  ensureAtualHeaders(sheet, config.EMPRESA_NOME);
+
+  var maxRows = Math.max(sheet.getLastRow(), items.length + 5);
+  if (maxRows >= 2) {
+    var clearRange = sheet.getRange(2, 1, maxRows - 1, 21);
+    clearRange.clearContent();
+    clearRange.clearFormat();
+    clearRange.setBorder(false, false, false, false, false, false);
+  }
+
+  if (items.length > 0) {
+    var matrix = [];
+    for (var i = 0; i < items.length; i++) {
+      var item = items[i];
+      var num = formatReceiptNumber(i + 1);
+      item.reciboNum = num;
+      var cbiText = buildCbiCellText(item);
+      item.snapshotCbi = cbiText;
+      var valorNum = parseBrazilianCurrency(item.valor);
+
+      matrix.push([
+        num,
+        cbiText,
+        item.empresa || 'VERIFICAR',
+        normalizeServiceName(item.servico),
+        valorNum,
+        '',
+        item.id || Utilities.getUuid(),
+        item.tipo || 'ENVIO',
+        item.dataIso || '',
+        item.hora || '',
+        item.equipamentos || '',
+        item.obsExtra || '',
+        item.status || 'OK',
+        item.motivoRevisao || '',
+        item.origem || '',
+        item.destino || '',
+        item.driveFileId || '',
+        item.nomeArquivo || '',
+        item.mimeType || '',
+        item.driveFileUrl || '',
+        cbiText,
+      ]);
+    }
+
+    var dataRange = sheet.getRange(2, 1, matrix.length, 21);
+    dataRange.setValues(matrix);
+
+    // Format Cols A-E cleanly matching user's Excel table
+    var visRange = sheet.getRange(2, 1, matrix.length, 5);
+    visRange
+      .setFontFamily('Arial')
+      .setFontSize(10)
+      .setBackground('#FFFFFF')
+      .setFontColor('#000000')
+      .setVerticalAlignment('middle')
+      .setBorder(true, true, true, true, true, true, '#000000', SpreadsheetApp.BorderStyle.SOLID);
+
+    sheet.getRange(2, 1, matrix.length, 1).setNumberFormat('@').setHorizontalAlignment('center');
+    sheet.getRange(2, 2, matrix.length, 1).setWrap(true).setHorizontalAlignment('left');
+    sheet.getRange(2, 3, matrix.length, 1).setHorizontalAlignment('center');
+    sheet.getRange(2, 4, matrix.length, 1).setHorizontalAlignment('center');
+    sheet
+      .getRange(2, 5, matrix.length, 1)
+      .setNumberFormat('R$ #,##0.00')
+      .setHorizontalAlignment('right');
+
+    // Subtle row highlighting for items needing review/duplicate check
+    for (var r = 0; r < items.length; r++) {
+      var st = items[r].status;
+      if (st === 'DUPLICADO?') {
+        sheet.getRange(r + 2, 1, 1, 5).setBackground('#FEF2F2');
+      } else if (st === 'REVISAR') {
+        sheet.getRange(r + 2, 1, 1, 5).setBackground('#FFFBEB');
+      }
+    }
+
+    sheet.getRange(2, 7, matrix.length, 15).setFontSize(9).setFontColor('#475569');
+  }
+
+  // Write TOTAL row
+  var totalRow = items.length + 2;
+  sheet.getRange(totalRow, 4).setValue('TOTAL');
+  if (items.length > 0) {
+    sheet.getRange(totalRow, 5).setFormula('=SUM(E2:E' + (items.length + 1) + ')');
+  } else {
+    sheet.getRange(totalRow, 5).setValue(0);
+  }
+  sheet
+    .getRange(totalRow, 4, 1, 2)
+    .setFontFamily('Arial')
+    .setFontSize(10)
+    .setFontWeight('bold')
+    .setBackground('#FFFFFF')
+    .setFontColor('#000000')
+    .setVerticalAlignment('middle');
+  sheet.getRange(totalRow, 4).setHorizontalAlignment('center');
+  sheet.getRange(totalRow, 5).setNumberFormat('R$ #,##0.00').setHorizontalAlignment('right');
+
+  return items;
+}
+
+function executeTwoPassRename(loteFolder, items, prefix) {
+  var plan = computeTwoPassRenamePlan(items, prefix);
+  var i;
+  for (i = 0; i < plan.pass1.length; i++) {
+    try {
+      DriveApp.getFileById(plan.pass1[i].fileId).setName(plan.pass1[i].tempName);
+    } catch (e) {
+      // ignore missing file
+    }
+  }
+  for (i = 0; i < plan.pass2.length; i++) {
+    var step = plan.pass2[i];
+    if (step.fileId) {
+      try {
+        var f = DriveApp.getFileById(step.fileId);
+        f.setName(step.finalName);
+        if (f.getParents().hasNext()) {
+          // Ensure it lives inside loteFolder
+          f.moveTo(loteFolder);
+        }
+      } catch (e2) {
+        // ignore
+      }
+    }
+    if (items[i]) {
+      items[i].reciboNum = step.reciboNum;
+      items[i].nomeArquivo = step.finalName;
+    }
+  }
+  return items;
+}
+
+function countInboxPending(entradaFolder) {
+  var count = 0;
+  var files = entradaFolder.getFiles();
+  while (files.hasNext()) {
+    var f = files.next();
+    if (!f.isTrashed() && SUPPORTED_MIME_TYPES[String(f.getMimeType()).toLowerCase()]) {
+      count++;
+    }
+  }
+  return count;
+}
+
+function ingestBlob(ss, folders, config, labs, currentItems, historyFingerprints, blob, originalName, mimeType) {
+  var apiKey = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
+  if (!apiKey) {
+    throw new Error('Chave GEMINI_API_KEY não configurada na planilha. Abra Extensões > Apps Script ou o menu Reembolso Calibração.');
+  }
+
+  var base64Data = Utilities.base64Encode(blob.getBytes());
+  var companyConfig = {
+    nome: config.EMPRESA_NOME,
+    endereco: config.EMPRESA_ENDERECO,
+    termos: config.EMPRESA_TERMOS,
+  };
+
+  var aiData = analyzeReceiptWithGemini(
+    base64Data,
+    mimeType,
+    apiKey,
+    config.MODELO_GEMINI || 'gemini-2.5-flash',
+    companyConfig,
+    labs
+  );
+
+  var classification = classifyTrip(aiData, companyConfig, labs);
+  var servico = normalizeServiceName(aiData.plataforma || 'UBER ENVIOS');
+  var valor = parseBrazilianCurrency(aiData.valor);
+  var dataIso = aiData.data_iso || Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
+  var hora = aiData.hora || '';
+  var equip = aiData.observacao_equipamentos ? String(aiData.observacao_equipamentos).trim() : '';
+
+  var status = classification.status;
+  var motivo = classification.motivoRevisao || '';
+  if (valor <= 0) {
+    status = 'REVISAR';
+    motivo = (motivo ? motivo + ' | ' : '') + 'Valor não identificado automaticamente';
+  }
+
+  var dup = detectDuplicate(
+    { dataIso: dataIso, hora: hora, valor: valor, servico: servico },
+    currentItems,
+    historyFingerprints
+  );
+  if (dup.isDuplicate) {
+    status = 'DUPLICADO?';
+    var dupLabel = dup.source === 'HISTORICO' ? 'Já enviado em lote anterior (Histórico)' : 'Já existe neste lote atual';
+    motivo = (motivo ? motivo + ' | ' : '') + 'Possível duplicata: ' + dupLabel;
+  }
+
+  var nextNum = currentItems.length + 1;
+  var finalName = buildRenamedFilename(nextNum, originalName, mimeType, config.PREFIXO_RECIBO || 'recibo ');
+  blob.setName(finalName);
+  var createdFile = folders.lote.createFile(blob);
+
+  return {
+    id: Utilities.getUuid(),
+    reciboNum: formatReceiptNumber(nextNum),
+    tipo: classification.tipo,
+    dataIso: dataIso,
+    hora: hora,
+    equipamentos: equip,
+    obsExtra: '',
+    empresa: classification.empresa,
+    servico: servico,
+    valor: valor,
+    status: status,
+    motivoRevisao: motivo,
+    origem: aiData.endereco_origem || '',
+    destino: aiData.endereco_destino || '',
+    driveFileId: createdFile.getId(),
+    nomeArquivo: finalName,
+    mimeType: mimeType,
+    driveFileUrl: createdFile.getUrl(),
+    snapshotCbi: '',
+  };
+}
+
+function buildStateResponse(ss) {
+  var config = getConfigMap(ss);
+  var folders = ensureFolderStructure(ss);
+  var items = readCurrentItems(ss, true);
+  var labs = readLabs(ss);
+  var hist = readHistoryAndFingerprints(ss);
+  var props = PropertiesService.getScriptProperties();
+
+  return {
+    ok: true,
+    items: items,
+    labs: labs,
+    history: hist.batches,
+    config: config,
+    inboxPendingCount: countInboxPending(folders.entrada),
+    hasGeminiKey: Boolean(props.getProperty('GEMINI_API_KEY')),
+    spreadsheetUrl: ss.getUrl(),
+    spreadsheetName: ss.getName(),
+    folders: {
+      rootUrl: folders.root.getUrl(),
+      entradaUrl: folders.entrada.getUrl(),
+      loteUrl: folders.lote.getUrl(),
+      historicoUrl: folders.historico.getUrl(),
+      revisarUrl: folders.revisar.getUrl(),
+    },
+  };
+}
+
+function handleUploadAndAnalyze(ss, payload) {
+  if (!payload || !payload.base64Data || !payload.mimeType) {
+    throw new Error('Arquivo inválido para análise.');
+  }
+  var mimeType = String(payload.mimeType).toLowerCase();
+  if (!SUPPORTED_MIME_TYPES[mimeType]) {
+    throw new Error('Formato não suportado: ' + mimeType);
+  }
+  var bytes = Utilities.base64Decode(payload.base64Data);
+  if (bytes.length > MAX_UPLOAD_BYTES) {
+    throw new Error('Arquivo excede o limite de 10 MB.');
+  }
+
+  var folders = ensureFolderStructure(ss);
+  var config = getConfigMap(ss);
+  var labs = readLabs(ss);
+  var items = readCurrentItems(ss, true);
+  var hist = readHistoryAndFingerprints(ss);
+
+  var fileName = payload.fileName || 'comprovante';
+  var blob = Utilities.newBlob(bytes, mimeType, fileName);
+  var newItem = ingestBlob(ss, folders, config, labs, items, hist.fingerprints, blob, fileName, mimeType);
+  items.push(newItem);
+  writeCurrentItems(ss, items);
+
+  return {
+    ok: true,
+    item: newItem,
+    items: items,
+  };
+}
+
+function handleProcessInbox(ss) {
+  var folders = ensureFolderStructure(ss);
+  var config = getConfigMap(ss);
+  var labs = readLabs(ss);
+  var items = readCurrentItems(ss, true);
+  var hist = readHistoryAndFingerprints(ss);
+  var apiKey = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
+  if (!apiKey) {
+    throw new Error('Chave GEMINI_API_KEY não configurada no Apps Script.');
+  }
+
+  var fileIter = folders.entrada.getFiles();
+  var candidates = [];
+  while (fileIter.hasNext()) {
+    var f = fileIter.next();
+    if (!f.isTrashed()) candidates.push(f);
+  }
+
+  var processed = [];
+  var errors = [];
+  var count = 0;
+
+  for (var i = 0; i < candidates.length && count < MAX_INBOX_BATCH; i++) {
+    var file = candidates[i];
+    var mime = String(file.getMimeType() || '').toLowerCase();
+    var size = file.getSize();
+
+    if (!SUPPORTED_MIME_TYPES[mime] || size > MAX_INBOX_BYTES) {
+      file.moveTo(folders.revisar);
+      errors.push({ fileName: file.getName(), reason: !SUPPORTED_MIME_TYPES[mime] ? 'Formato não suportado' : 'Arquivo > 15 MB' });
+      continue;
+    }
+
+    count++;
+    try {
+      var blob = file.getBlob();
+      var base64Data = Utilities.base64Encode(blob.getBytes());
+      var companyConfig = {
+        nome: config.EMPRESA_NOME,
+        endereco: config.EMPRESA_ENDERECO,
+        termos: config.EMPRESA_TERMOS,
+      };
+      var aiData = analyzeReceiptWithGemini(
+        base64Data,
+        mime,
+        apiKey,
+        config.MODELO_GEMINI || 'gemini-2.5-flash',
+        companyConfig,
+        labs
+      );
+      var classification = classifyTrip(aiData, companyConfig, labs);
+      var servico = normalizeServiceName(aiData.plataforma || 'UBER ENVIOS');
+      var valor = parseBrazilianCurrency(aiData.valor);
+      var dataIso = aiData.data_iso || Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
+      var hora = aiData.hora || '';
+      var equip = aiData.observacao_equipamentos ? String(aiData.observacao_equipamentos).trim() : '';
+
+      var status = classification.status;
+      var motivo = classification.motivoRevisao || '';
+      if (valor <= 0) {
+        status = 'REVISAR';
+        motivo = (motivo ? motivo + ' | ' : '') + 'Valor não identificado automaticamente';
+      }
+
+      var dup = detectDuplicate(
+        { dataIso: dataIso, hora: hora, valor: valor, servico: servico },
+        items,
+        hist.fingerprints
+      );
+      if (dup.isDuplicate) {
+        status = 'DUPLICADO?';
+        motivo = (motivo ? motivo + ' | ' : '') + 'Possível duplicata (' + dup.source + ')';
+      }
+
+      var nextNum = items.length + 1;
+      var finalName = buildRenamedFilename(nextNum, file.getName(), mime, config.PREFIXO_RECIBO || 'recibo ');
+      file.setName(finalName);
+      file.moveTo(folders.lote);
+
+      var createdItem = {
+        id: Utilities.getUuid(),
+        reciboNum: formatReceiptNumber(nextNum),
+        tipo: classification.tipo,
+        dataIso: dataIso,
+        hora: hora,
+        equipamentos: equip,
+        obsExtra: '',
+        empresa: classification.empresa,
+        servico: servico,
+        valor: valor,
+        status: status,
+        motivoRevisao: motivo,
+        origem: aiData.endereco_origem || '',
+        destino: aiData.endereco_destino || '',
+        driveFileId: file.getId(),
+        nomeArquivo: finalName,
+        mimeType: mime,
+        driveFileUrl: file.getUrl(),
+        snapshotCbi: '',
+      };
+
+      items.push(createdItem);
+      processed.push(createdItem);
+    } catch (err) {
+      // Transient Gemini error keeps file in Entrada for retry unless payload is permanently unparseable
+      errors.push({ fileName: file.getName(), reason: String(err.message || err) });
+    }
+  }
+
+  if (processed.length > 0) {
+    items.sort(function (a, b) {
+      var ka = (a.dataIso || '') + ' ' + (a.hora || '');
+      var kb = (b.dataIso || '') + ' ' + (b.hora || '');
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
+    });
+    executeTwoPassRename(folders.lote, items, config.PREFIXO_RECIBO || 'recibo ');
+    writeCurrentItems(ss, items);
+  }
+
+  return {
+    ok: true,
+    processed: processed,
+    errors: errors,
+    remaining: countInboxPending(folders.entrada),
+    items: items,
+  };
+}
+
+function handleUpdateItem(ss, payload) {
+  if (!payload || !payload.item || !payload.item.id) {
+    throw new Error('Item inválido para atualização.');
+  }
+  var items = readCurrentItems(ss, true);
+  var updated = payload.item;
+  var found = false;
+  for (var i = 0; i < items.length; i++) {
+    if (items[i].id === updated.id) {
+      items[i].tipo = updated.tipo || items[i].tipo;
+      items[i].dataIso = updated.dataIso !== undefined ? updated.dataIso : items[i].dataIso;
+      items[i].hora = updated.hora !== undefined ? updated.hora : items[i].hora;
+      items[i].equipamentos = updated.equipamentos !== undefined ? updated.equipamentos : items[i].equipamentos;
+      items[i].obsExtra = updated.obsExtra !== undefined ? updated.obsExtra : items[i].obsExtra;
+      items[i].empresa = updated.empresa !== undefined ? updated.empresa : items[i].empresa;
+      items[i].servico = updated.servico !== undefined ? normalizeServiceName(updated.servico) : items[i].servico;
+      items[i].valor = updated.valor !== undefined ? parseBrazilianCurrency(updated.valor) : items[i].valor;
+      items[i].status = updated.status !== undefined ? updated.status : items[i].status;
+      items[i].motivoRevisao = updated.motivoRevisao !== undefined ? updated.motivoRevisao : items[i].motivoRevisao;
+      found = true;
+      break;
+    }
+  }
+  if (!found) {
+    throw new Error('Recibo não encontrado na planilha.');
+  }
+  writeCurrentItems(ss, items);
+  return { ok: true, items: items };
+}
+
+function handleDeleteItem(ss, payload) {
+  if (!payload || !payload.id) {
+    throw new Error('ID do recibo não informado.');
+  }
+  var folders = ensureFolderStructure(ss);
+  var config = getConfigMap(ss);
+  var items = readCurrentItems(ss, true);
+  var nextItems = [];
+  var deletedFileId = null;
+
+  for (var i = 0; i < items.length; i++) {
+    if (items[i].id === payload.id) {
+      deletedFileId = items[i].driveFileId;
+    } else {
+      nextItems.push(items[i]);
+    }
+  }
+
+  if (deletedFileId) {
+    try {
+      DriveApp.getFileById(deletedFileId).setTrashed(true);
+    } catch (e) {
+      // ignore if already trashed
+    }
+  }
+
+  executeTwoPassRename(folders.lote, nextItems, config.PREFIXO_RECIBO || 'recibo ');
+  writeCurrentItems(ss, nextItems);
+  return { ok: true, items: nextItems };
+}
+
+function handleReorderItems(ss, payload) {
+  var folders = ensureFolderStructure(ss);
+  var config = getConfigMap(ss);
+  var items = readCurrentItems(ss, true);
+
+  if (payload && payload.sortByDate) {
+    items.sort(function (a, b) {
+      var ka = (a.dataIso || '') + ' ' + (a.hora || '');
+      var kb = (b.dataIso || '') + ' ' + (b.hora || '');
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
+    });
+  } else if (payload && payload.orderedIds && payload.orderedIds.length) {
+    var map = {};
+    for (var i = 0; i < items.length; i++) {
+      map[items[i].id] = items[i];
+    }
+    var reordered = [];
+    for (var j = 0; j < payload.orderedIds.length; j++) {
+      var id = payload.orderedIds[j];
+      if (map[id]) {
+        reordered.push(map[id]);
+        delete map[id];
+      }
+    }
+    for (var k = 0; k < items.length; k++) {
+      if (map[items[k].id]) reordered.push(items[k]);
+    }
+    items = reordered;
+  }
+
+  executeTwoPassRename(folders.lote, items, config.PREFIXO_RECIBO || 'recibo ');
+  writeCurrentItems(ss, items);
+  return { ok: true, items: items };
+}
+
+function handleGetReceiptFile(payload) {
+  if (!payload || !payload.fileId) {
+    throw new Error('fileId não informado.');
+  }
+  var file = DriveApp.getFileById(payload.fileId);
+  var blob = file.getBlob();
+  return {
+    ok: true,
+    fileName: file.getName(),
+    mimeType: file.getMimeType(),
+    base64Data: Utilities.base64Encode(blob.getBytes()),
+  };
+}
+
+function handleCloseBatch(ss, payload) {
+  var folders = ensureFolderStructure(ss);
+  var items = readCurrentItems(ss, true);
+  if (items.length === 0) {
+    throw new Error('Não há recibos no lote atual para fechar.');
+  }
+
+  for (var chk = 0; chk < items.length; chk++) {
+    if (items[chk].status === 'DUPLICADO?') {
+      throw new Error('Existem itens marcados como DUPLICADO?. Resolva ou remova antes de fechar o lote.');
+    }
+  }
+
+  var total = 0;
+  for (var i = 0; i < items.length; i++) {
+    total += parseBrazilianCurrency(items[i].valor);
+  }
+  var totalStr = 'R$ ' + total.toFixed(2).replace('.', ',');
+  var todayStr = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
+  var folderName = todayStr + ' - ' + totalStr + ' (' + items.length + ' recibos)';
+  var archiveFolder = folders.historico.createFolder(folderName);
+
+  // Save PNG table if sent from frontend
+  if (payload && payload.tablePngBase64) {
+    try {
+      var pngBytes = Utilities.base64Decode(payload.tablePngBase64);
+      var pngBlob = Utilities.newBlob(pngBytes, 'image/png', 'Tabela_Reembolso.png');
+      archiveFolder.createFile(pngBlob);
+    } catch (pngErr) {
+      // non-fatal
+    }
+  }
+
+  // Export native PDF of Reembolso Atual A1:E{totalRow}
+  try {
+    var atualSheet = ss.getSheetByName(SHEET_NAMES.ATUAL);
+    var totalRow = items.length + 2;
+    var exportUrl =
+      'https://docs.google.com/spreadsheets/d/' +
+      ss.getId() +
+      '/export?format=pdf&gid=' +
+      atualSheet.getSheetId() +
+      '&range=A1:E' +
+      totalRow +
+      '&portrait=true&fitw=true&gridlines=false&printtitle=false&sheetnames=false&fzr=false';
+
+    var pdfResp = UrlFetchApp.fetch(exportUrl, {
+      headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
+      muteHttpExceptions: true,
+    });
+    if (pdfResp.getResponseCode() === 200) {
+      var pdfBlob = pdfResp.getBlob().setName('Tabela_Reembolso.pdf');
+      archiveFolder.createFile(pdfBlob);
+    }
+  } catch (pdfErr) {
+    // non-fatal if export quota exceeded
+  }
+
+  // Move receipt files to archive subfolder
+  var itemArchiveUrls = {};
+  for (var j = 0; j < items.length; j++) {
+    var fid = items[j].driveFileId;
+    if (fid) {
+      try {
+        var f = DriveApp.getFileById(fid);
+        f.moveTo(archiveFolder);
+        itemArchiveUrls[fid] = f.getUrl();
+      } catch (moveErr) {
+        itemArchiveUrls[fid] = items[j].driveFileUrl || '';
+      }
+    }
+  }
+
+  // Move any leftover files in 02 - Lote Atual
+  var leftovers = folders.lote.getFiles();
+  while (leftovers.hasNext()) {
+    var lf = leftovers.next();
+    if (!lf.isTrashed()) {
+      lf.moveTo(archiveFolder);
+    }
+  }
+
+  // Append to Histórico sheet
+  var histSheet = ensureHistorySheet(ss);
+  var batchId = 'LOTE-' + Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyyMMdd-HHmmss');
+  var closedAt = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm');
+  var archiveUrl = archiveFolder.getUrl();
+
+  var histRows = [];
+  for (var k = 0; k < items.length; k++) {
+    var it = items[k];
+    var fp = buildDuplicateFingerprint(it.dataIso, it.hora, it.valor, it.servico);
+    histRows.push([
+      batchId,
+      closedAt,
+      total,
+      items.length,
+      archiveUrl,
+      it.reciboNum,
+      buildCbiCellText(it),
+      it.empresa,
+      it.servico,
+      parseBrazilianCurrency(it.valor),
+      it.dataIso,
+      it.hora,
+      fp,
+      itemArchiveUrls[it.driveFileId] || it.driveFileUrl || '',
+    ]);
+  }
+  var startHistRow = Math.max(2, histSheet.getLastRow() + 1);
+  histSheet.getRange(startHistRow, 1, histRows.length, 14).setValues(histRows);
+
+  // Clear Reembolso Atual
+  writeCurrentItems(ss, []);
+
+  var hist = readHistoryAndFingerprints(ss);
+  return {
+    ok: true,
+    batchFolderUrl: archiveUrl,
+    items: [],
+    history: hist.batches,
+  };
+}
+
+function handleSaveLabs(ss, payload) {
+  if (!payload || !Array.isArray(payload.labs)) {
+    throw new Error('Lista de laboratórios inválida.');
+  }
+  writeLabs(ss, payload.labs);
+  return { ok: true, labs: readLabs(ss) };
+}
+
+function handleSaveConfig(ss, payload) {
+  if (!payload || !payload.config) {
+    throw new Error('Configurações inválidas.');
+  }
+  var allowed = ['EMPRESA_NOME', 'EMPRESA_ENDERECO', 'EMPRESA_TERMOS', 'MODELO_GEMINI', 'PREFIXO_RECIBO'];
+  var updates = {};
+  for (var i = 0; i < allowed.length; i++) {
+    var k = allowed[i];
+    if (payload.config[k] !== undefined) {
+      updates[k] = String(payload.config[k]);
+    }
+  }
+  setConfigKeys(ss, updates);
+  var items = readCurrentItems(ss, true);
+  writeCurrentItems(ss, items);
+  return { ok: true, config: getConfigMap(ss) };
+}
+
+function processarEntradaManual() {
+  var ss = getSpreadsheet();
+  var res = handleProcessInbox(ss);
+  SpreadsheetApp.getUi().alert(
+    'Processamento concluído!\n\nProcessados: ' +
+      res.processed.length +
+      '\nErros: ' +
+      res.errors.length +
+      '\nRestantes na Entrada: ' +
+      res.remaining
+  );
+}
+
+function reordenarPlanilhaManual() {
+  var ss = getSpreadsheet();
+  var res = handleReorderItems(ss, {});
+  SpreadsheetApp.getUi().alert('Recibos renumerados e arquivos sincronizados (' + res.items.length + ' itens).');
+}
+
+function jsonOutput(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}
+
+function doGet() {
+  return jsonOutput({
+    ok: true,
+    service: 'reembolso-calibracao-api',
+    version: '1.0.0',
+  });
+}
+
+function doPost(e) {
+  try {
+    var raw = e && e.postData && e.postData.contents ? e.postData.contents : '{}';
+    var req = JSON.parse(raw);
+    var expectedToken = getOrCreateApiToken();
+
+    if (!req || req.token !== expectedToken) {
+      return jsonOutput({ ok: false, error: 'UNAUTHORIZED' });
+    }
+
+    var action = req.action || 'ping';
+    var payload = req.payload || {};
+    var ss = getSpreadsheet();
+
+    if (action === 'ping') {
+      var foldersPing = ensureFolderStructure(ss);
+      return jsonOutput({
+        ok: true,
+        configured: {
+          hasGeminiKey: Boolean(PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY')),
+          hasFolders: true,
+        },
+        spreadsheetName: ss.getName(),
+        spreadsheetUrl: ss.getUrl(),
+        folders: {
+          rootUrl: foldersPing.root.getUrl(),
+          entradaUrl: foldersPing.entrada.getUrl(),
+          loteUrl: foldersPing.lote.getUrl(),
+          historicoUrl: foldersPing.historico.getUrl(),
+          revisarUrl: foldersPing.revisar.getUrl(),
+        },
+      });
+    }
+
+    if (action === 'getReceiptFile') {
+      return jsonOutput(handleGetReceiptFile(payload));
+    }
+
+    // Mutating / synchronized actions acquire ScriptLock
+    var lock = LockService.getScriptLock();
+    lock.waitLock(25000);
+    try {
+      if (action === 'getState') {
+        return jsonOutput(buildStateResponse(ss));
+      }
+      if (action === 'uploadAndAnalyze') {
+        return jsonOutput(handleUploadAndAnalyze(ss, payload));
+      }
+      if (action === 'processInbox') {
+        return jsonOutput(handleProcessInbox(ss));
+      }
+      if (action === 'updateItem') {
+        return jsonOutput(handleUpdateItem(ss, payload));
+      }
+      if (action === 'deleteItem') {
+        return jsonOutput(handleDeleteItem(ss, payload));
+      }
+      if (action === 'reorderItems') {
+        return jsonOutput(handleReorderItems(ss, payload));
+      }
+      if (action === 'closeBatch') {
+        return jsonOutput(handleCloseBatch(ss, payload));
+      }
+      if (action === 'saveLabs') {
+        return jsonOutput(handleSaveLabs(ss, payload));
+      }
+      if (action === 'saveConfig') {
+        return jsonOutput(handleSaveConfig(ss, payload));
+      }
+      return jsonOutput({ ok: false, error: 'UNKNOWN_ACTION: ' + action });
+    } finally {
+      lock.releaseLock();
+    }
+  } catch (err) {
+    return jsonOutput({
+      ok: false,
+      error: err && err.message ? err.message : String(err),
+    });
+  }
+}

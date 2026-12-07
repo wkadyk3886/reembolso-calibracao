@@ -1,0 +1,247 @@
+/* eslint-disable no-var */
+
+function formatReceiptNumber(num) {
+  var n = parseInt(num, 10);
+  if (isNaN(n) || n < 1) n = 1;
+  return n < 10 ? '0' + n : String(n);
+}
+
+function parseBrazilianCurrency(val) {
+  if (typeof val === 'number') {
+    return isNaN(val) ? 0 : Math.round(val * 100) / 100;
+  }
+  if (val === null || val === undefined) return 0;
+  var s = String(val).trim();
+  if (!s) return 0;
+  s = s.replace(/[^\d,.-]/g, '');
+  if (!s) return 0;
+
+  var lastComma = s.lastIndexOf(',');
+  var lastDot = s.lastIndexOf('.');
+  if (lastComma > -1 && lastDot > -1) {
+    if (lastComma > lastDot) {
+      // 1.234,56 -> 1234.56
+      s = s.replace(/\./g, '').replace(',', '.');
+    } else {
+      // 1,234.56 -> 1234.56
+      s = s.replace(/,/g, '');
+    }
+  } else if (lastComma > -1) {
+    s = s.replace(',', '.');
+  }
+
+  var parsed = parseFloat(s);
+  return isNaN(parsed) ? 0 : Math.round(parsed * 100) / 100;
+}
+
+function formatDateBrShort(dataIso) {
+  if (!dataIso) return '';
+  var m = String(dataIso).match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) return m[3] + '/' + m[2];
+  var m2 = String(dataIso).match(/^(\d{2})\/(\d{2})/);
+  if (m2) return m2[1] + '/' + m2[2];
+  return String(dataIso);
+}
+
+function buildCbiCellText(item) {
+  var tipo = (item.tipo || 'ENVIO').toUpperCase();
+  var ddmm = formatDateBrShort(item.dataIso);
+  var line1 = tipo + '  Calibração' + (ddmm ? ' ' + ddmm : '');
+  var obsExtra = item.obsExtra ? String(item.obsExtra).trim() : '';
+  if (obsExtra) {
+    line1 += '   ' + obsExtra;
+  }
+  var equip = item.equipamentos ? String(item.equipamentos).trim() : '';
+  return equip ? line1 + '\n' + equip : line1;
+}
+
+function normalizeServiceName(servico) {
+  var s = String(servico || '').toUpperCase();
+  if (s.indexOf('99') !== -1) return '99 MOTO';
+  return 'UBER ENVIOS';
+}
+
+function buildDuplicateFingerprint(dataIso, hora, valor, servico) {
+  var d = String(dataIso || '').trim();
+  var h = String(hora || '').trim();
+  var v = parseBrazilianCurrency(valor).toFixed(2);
+  var srv = normalizeServiceName(servico);
+  return [d, h, v, srv].join('|');
+}
+
+function detectDuplicate(candidate, currentItems, historyFingerprints, ignoreItemId) {
+  if (!candidate || !candidate.dataIso) {
+    return { isDuplicate: false, source: null };
+  }
+  var fp = buildDuplicateFingerprint(
+    candidate.dataIso,
+    candidate.hora,
+    candidate.valor,
+    candidate.servico
+  );
+
+  if (currentItems && currentItems.length) {
+    for (var i = 0; i < currentItems.length; i++) {
+      var cur = currentItems[i];
+      if (ignoreItemId && cur.id === ignoreItemId) continue;
+      var curFp = buildDuplicateFingerprint(cur.dataIso, cur.hora, cur.valor, cur.servico);
+      if (curFp === fp) {
+        return { isDuplicate: true, source: 'LOTE_ATUAL' };
+      }
+    }
+  }
+
+  if (historyFingerprints && historyFingerprints.length) {
+    for (var j = 0; j < historyFingerprints.length; j++) {
+      if (String(historyFingerprints[j]).trim() === fp) {
+        return { isDuplicate: true, source: 'HISTORICO' };
+      }
+    }
+  }
+
+  return { isDuplicate: false, source: null };
+}
+
+function extractExtension(fileName, mimeType) {
+  if (fileName && String(fileName).indexOf('.') !== -1) {
+    var parts = String(fileName).split('.');
+    var ext = parts[parts.length - 1].toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (ext) return ext;
+  }
+  var map = {
+    'application/pdf': 'pdf',
+    'image/png': 'png',
+    'image/jpeg': 'jpg',
+    'image/jpg': 'jpg',
+    'image/webp': 'webp',
+    'image/heic': 'heic',
+    'image/heif': 'heif',
+  };
+  return map[String(mimeType || '').toLowerCase()] || 'jpg';
+}
+
+function buildRenamedFilename(indexOneBased, originalName, mimeType, prefix) {
+  var pfx = prefix !== undefined && prefix !== null ? String(prefix) : 'recibo ';
+  var num = formatReceiptNumber(indexOneBased);
+  var ext = extractExtension(originalName, mimeType);
+  return pfx + num + '.' + ext;
+}
+
+function computeTwoPassRenamePlan(items, prefix) {
+  var pass1 = [];
+  var pass2 = [];
+  for (var i = 0; i < items.length; i++) {
+    var item = items[i];
+    var fileId = item.driveFileId;
+    var numStr = formatReceiptNumber(i + 1);
+    var finalName = buildRenamedFilename(
+      i + 1,
+      item.nomeArquivo || item.originalName || '',
+      item.mimeType || '',
+      prefix
+    );
+    if (fileId) {
+      pass1.push({ fileId: fileId, tempName: '__tmp_' + fileId });
+    }
+    pass2.push({
+      itemId: item.id,
+      fileId: fileId,
+      reciboNum: numStr,
+      finalName: finalName,
+    });
+  }
+  return { pass1: pass1, pass2: pass2 };
+}
+
+function parseCbiFirstLine(firstLine, fallbackYear) {
+  var text = String(firstLine || '').trim();
+  var tipo = /^RETIRADA\b/i.test(text) ? 'RETIRADA' : 'ENVIO';
+  var year = fallbackYear || String(new Date().getFullYear());
+  var dataIso = '';
+  var dateMatch = text.match(/(\d{2})\/(\d{2})(?:\/(\d{2,4}))?/);
+  if (dateMatch) {
+    var dd = dateMatch[1];
+    var mm = dateMatch[2];
+    var yyyy = dateMatch[3]
+      ? dateMatch[3].length === 2
+        ? '20' + dateMatch[3]
+        : dateMatch[3]
+      : year;
+    dataIso = yyyy + '-' + mm + '-' + dd;
+  }
+
+  var obsExtra = '';
+  if (dateMatch) {
+    var afterDate = text.slice(text.indexOf(dateMatch[0]) + dateMatch[0].length).trim();
+    obsExtra = afterDate;
+  }
+
+  return { tipo: tipo, dataIso: dataIso, obsExtra: obsExtra };
+}
+
+function reconcileManualSheetEdits(storedItem, visibleRow) {
+  var updated = {};
+  for (var k in storedItem) {
+    if (Object.prototype.hasOwnProperty.call(storedItem, k)) {
+      updated[k] = storedItem[k];
+    }
+  }
+
+  var changed = false;
+  var expectedCbi = storedItem.snapshotCbi || buildCbiCellText(storedItem);
+  var rawCbi = visibleRow.cbiText !== undefined && visibleRow.cbiText !== null ? String(visibleRow.cbiText).trim() : '';
+
+  if (rawCbi && rawCbi !== expectedCbi.trim()) {
+    changed = true;
+    var lines = rawCbi.split(/\r?\n/);
+    var fallbackYear = storedItem.dataIso ? String(storedItem.dataIso).slice(0, 4) : String(new Date().getFullYear());
+    var parsedFirst = parseCbiFirstLine(lines[0], fallbackYear);
+    updated.tipo = parsedFirst.tipo;
+    if (parsedFirst.dataIso) updated.dataIso = parsedFirst.dataIso;
+    updated.obsExtra = parsedFirst.obsExtra;
+    updated.equipamentos = lines
+      .slice(1)
+      .map(function (l) {
+        return l.trim();
+      })
+      .filter(Boolean)
+      .join('\n');
+    updated.snapshotCbi = rawCbi;
+  }
+
+  var visEmpresa = visibleRow.empresa !== undefined && visibleRow.empresa !== null ? String(visibleRow.empresa).trim() : '';
+  if (visEmpresa && visEmpresa !== String(storedItem.empresa || '').trim()) {
+    updated.empresa = visEmpresa;
+    changed = true;
+  }
+
+  var visServico = visibleRow.servico !== undefined && visibleRow.servico !== null ? normalizeServiceName(visibleRow.servico) : '';
+  if (visServico && visServico !== normalizeServiceName(storedItem.servico)) {
+    updated.servico = visServico;
+    changed = true;
+  }
+
+  var visValor = parseBrazilianCurrency(visibleRow.valor);
+  if (visibleRow.valor !== undefined && visibleRow.valor !== null && visibleRow.valor !== '' && visValor !== parseBrazilianCurrency(storedItem.valor)) {
+    updated.valor = visValor;
+    changed = true;
+  }
+
+  return { changed: changed, item: updated };
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = {
+    formatReceiptNumber: formatReceiptNumber,
+    parseBrazilianCurrency: parseBrazilianCurrency,
+    formatDateBrShort: formatDateBrShort,
+    buildCbiCellText: buildCbiCellText,
+    normalizeServiceName: normalizeServiceName,
+    buildDuplicateFingerprint: buildDuplicateFingerprint,
+    detectDuplicate: detectDuplicate,
+    extractExtension: extractExtension,
+    buildRenamedFilename: buildRenamedFilename,
+    computeTwoPassRenamePlan: computeTwoPassRenamePlan,
+    reconcileManualSheetEdits: reconcileManualSheetEdits,
+  };
+}

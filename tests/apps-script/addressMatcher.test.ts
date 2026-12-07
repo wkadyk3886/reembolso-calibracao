@@ -1,0 +1,180 @@
+import { describe, it, expect } from 'vitest';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const matcher = require('../../apps-script/src/01_AddressMatcher.js');
+
+const SAMPLE_COMPANY = {
+  nome: 'EMPRESA X',
+  endereco: 'Avenida Modelo, 1815 - Distrito Industrial, Campinas - SP, CEP 13000-010',
+  termos: 'modelo, modelllo, 1815, 13000-010, distrito industrial, empresa x',
+};
+
+const SAMPLE_LABS = [
+  {
+    id: 'LAB-1',
+    nomePlanilha: 'LAB ALFA',
+    apelidos: 'ALFA, ALFA METROLOGIA',
+    endereco: 'R. das Acácias, 406 - Centro, São Paulo - SP, 01000-020',
+    termos: 'acacias, 406, 01000-020',
+  },
+  {
+    id: 'LAB-2',
+    nomePlanilha: 'LAB BETAPS',
+    apelidos: 'BETA, BETAPS, BETA SERVICOS',
+    endereco: 'Rua Caquito, 498 - Zona Leste, São Paulo - SP, 03000-050',
+    termos: 'caquito, 498, 03000-050',
+  },
+  {
+    id: 'LAB-3',
+    nomePlanilha: 'LAB GAMA',
+    apelidos: 'GAMA, UNIDADE SUL',
+    endereco: 'Rua Compartilhada, 19 - Bairro Sul, Santo André - SP, 09000-100',
+    termos: 'compartilhada, 19, 09000-100, bairro sul',
+  },
+  {
+    id: 'LAB-4',
+    nomePlanilha: 'LAB DELTA',
+    apelidos: 'DELTA, DELTA CALIBRACOES',
+    endereco: 'Rua Compartilhada, 19 - Bairro Sul, Santo André - SP, 09000-100',
+    termos: 'compartilhada, 19, 09000-100, bairro sul',
+  },
+];
+
+describe('01_AddressMatcher', () => {
+  it('normalizes diacritics and Brazilian street abbreviations', () => {
+    expect(matcher.normalizeText('R. Dr. Gen. Sd. São José, nº 19 - CEP: 01000-020')).toBe(
+      'rua doutor general soldado sao jose 19 cep 01000020'
+    );
+    expect(matcher.normalizeText('Av. Modelo, 1815')).toBe('avenida modelo 1815');
+  });
+
+  it('extracts normalized 8-digit CEP from text', () => {
+    expect(matcher.extractCeps('Entrega em São Paulo - SP, 01000-020 e 13000010')).toEqual([
+      '01000020',
+      '13000010',
+    ]);
+  });
+
+  it('matches company by street+number, typo variants in termos, or CEP without false positives', () => {
+    expect(matcher.matchCompany('Av. Modelllo, 1815 - Guarulhos', SAMPLE_COMPANY)).toBe(true);
+    expect(matcher.matchCompany('Avenida Modelo, 1815 - Distrito Industrial', SAMPLE_COMPANY)).toBe(true);
+    expect(matcher.matchCompany('CEP 13000-010', SAMPLE_COMPANY)).toBe(true);
+    expect(matcher.matchCompany('Rua das Acácias, 406 - São Paulo', SAMPLE_COMPANY)).toBe(false);
+    expect(matcher.matchCompany('Avenida Modelo, 999 - Campinas', SAMPLE_COMPANY)).toBe(false);
+  });
+
+  it('matches laboratories by CEP, street+number, street name, or alias', () => {
+    const byAddress = matcher.matchLabs('R. das Acacias, 406', SAMPLE_LABS);
+    expect(byAddress.map((l: { nomePlanilha: string }) => l.nomePlanilha)).toEqual(['LAB ALFA']);
+
+    const byAlias = matcher.matchLabs('BETA SERVICOS - Zona Leste', SAMPLE_LABS);
+    expect(byAlias.map((l: { nomePlanilha: string }) => l.nomePlanilha)).toEqual(['LAB BETAPS']);
+
+    const shared = matcher.matchLabs('Rua Compartilhada, 19, Santo André', SAMPLE_LABS);
+    expect(shared).toHaveLength(2);
+  });
+
+  it('classifies Company -> Lab as ENVIO and Lab -> Company as RETIRADA', () => {
+    const envio = matcher.classifyTrip(
+      {
+        endereco_origem: 'Avenida Modelo, 1815 - Distrito Industrial',
+        endereco_destino: 'Rua das Acácias, 406 - Centro, São Paulo',
+        confianca: 'ALTA',
+        observacao_equipamentos: '1x Bloco padrão',
+      },
+      SAMPLE_COMPANY,
+      SAMPLE_LABS
+    );
+    expect(envio.tipo).toBe('ENVIO');
+    expect(envio.empresa).toBe('LAB ALFA');
+    expect(envio.status).toBe('OK');
+
+    const retirada = matcher.classifyTrip(
+      {
+        endereco_origem: 'Rua Caquito, 498 - Penha',
+        endereco_destino: 'Av Modelllo 1815',
+        confianca: 'ALTA',
+        observacao_equipamentos: '',
+      },
+      SAMPLE_COMPANY,
+      SAMPLE_LABS
+    );
+    expect(retirada.tipo).toBe('RETIRADA');
+    expect(retirada.empresa).toBe('LAB BETAPS');
+    expect(retirada.status).toBe('OK');
+  });
+
+  it('falls back to single-side lab match when company address is missing/unreadable', () => {
+    const envioOnlyDest = matcher.classifyTrip(
+      {
+        endereco_origem: 'Local não legível',
+        endereco_destino: 'CEP 01000-020',
+        confianca: 'MEDIA',
+      },
+      SAMPLE_COMPANY,
+      SAMPLE_LABS
+    );
+    expect(envioOnlyDest.tipo).toBe('ENVIO');
+    expect(envioOnlyDest.empresa).toBe('LAB ALFA');
+    expect(envioOnlyDest.status).toBe('OK');
+
+    const retiradaOnlyOrig = matcher.classifyTrip(
+      {
+        endereco_origem: 'Rua Caquito, 498',
+        endereco_destino: '',
+        confianca: 'MEDIA',
+      },
+      SAMPLE_COMPANY,
+      SAMPLE_LABS
+    );
+    expect(retiradaOnlyOrig.tipo).toBe('RETIRADA');
+    expect(retiradaOnlyOrig.empresa).toBe('LAB BETAPS');
+  });
+
+  it('marks REVISAR when only company matches and lab is unknown', () => {
+    const unknownLab = matcher.classifyTrip(
+      {
+        endereco_origem: 'Av. Modelo, 1815',
+        endereco_destino: 'Rua Desconhecida, 55',
+        confianca: 'ALTA',
+      },
+      SAMPLE_COMPANY,
+      SAMPLE_LABS
+    );
+    expect(unknownLab.tipo).toBe('ENVIO');
+    expect(unknownLab.empresa).toBe('VERIFICAR');
+    expect(unknownLab.status).toBe('REVISAR');
+    expect(unknownLab.motivoRevisao).toContain('Laboratório');
+  });
+
+  it('resolves shared address via AI suggestion or notes, else flags REVISAR naming both candidates', () => {
+    const resolvedByHint = matcher.classifyTrip(
+      {
+        endereco_origem: 'Av Modelo, 1815',
+        endereco_destino: 'Rua Compartilhada, 19 - Santo André',
+        laboratorio_sugerido: 'DELTA',
+        confianca: 'ALTA',
+      },
+      SAMPLE_COMPANY,
+      SAMPLE_LABS
+    );
+    expect(resolvedByHint.empresa).toBe('LAB DELTA');
+    expect(resolvedByHint.status).toBe('OK');
+
+    const ambiguous = matcher.classifyTrip(
+      {
+        endereco_origem: 'Av Modelo, 1815',
+        endereco_destino: 'Rua Compartilhada, 19 - Santo André',
+        laboratorio_sugerido: '',
+        observacao_equipamentos: '',
+        confianca: 'ALTA',
+      },
+      SAMPLE_COMPANY,
+      SAMPLE_LABS
+    );
+    expect(ambiguous.status).toBe('REVISAR');
+    expect(ambiguous.motivoRevisao).toContain('LAB GAMA');
+    expect(ambiguous.motivoRevisao).toContain('LAB DELTA');
+  });
+});
