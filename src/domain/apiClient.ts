@@ -2,6 +2,7 @@ import type {
   ApiCredentials,
   AppConfigMap,
   AppRemoteState,
+  CompanyProfile,
   HistoryBatch,
   Laboratory,
   ReceiptItem,
@@ -94,23 +95,42 @@ export async function pingApi(creds: ApiCredentials): Promise<{
 }
 
 export async function fetchRemoteState(creds: ApiCredentials): Promise<AppRemoteState> {
-  const res = await callApi<AppsScriptResponse & AppRemoteState>(creds, 'getState');
+  const res = await callApi<AppsScriptResponse & Partial<AppRemoteState>>(creds, 'getState');
+  const config = res.config as AppConfigMap;
+  const fallbackCompanies: CompanyProfile[] = [
+    {
+      id: 'EMP-01',
+      nome: config?.EMPRESA_NOME || 'EMPRESA',
+      apelidos: config?.EMPRESA_NOME || '',
+      endereco: config?.EMPRESA_ENDERECO || '',
+      termos: config?.EMPRESA_TERMOS || '',
+      padrao: true,
+      observacoes: '',
+    },
+  ];
   return {
     items: res.items || [],
     labs: res.labs || [],
+    companies: Array.isArray(res.companies) && res.companies.length > 0 ? res.companies : fallbackCompanies,
     history: res.history || [],
-    config: res.config,
+    config,
     inboxPendingCount: Number(res.inboxPendingCount || 0),
     hasGeminiKey: Boolean(res.hasGeminiKey),
     spreadsheetUrl: res.spreadsheetUrl || '',
     spreadsheetName: res.spreadsheetName || '',
-    folders: res.folders,
+    folders: res.folders || {
+      rootUrl: '',
+      entradaUrl: '',
+      loteUrl: '',
+      historicoUrl: '',
+      revisarUrl: '',
+    },
   };
 }
 
 export async function uploadAndAnalyzeReceipt(
   creds: ApiCredentials,
-  payload: { fileName: string; mimeType: string; base64Data: string }
+  payload: { fileName: string; mimeType: string; base64Data: string; defaultCentroCusto?: string }
 ): Promise<{ item: ReceiptItem; items: ReceiptItem[] }> {
   const res = await callApi<AppsScriptResponse & { item: ReceiptItem; items: ReceiptItem[] }>(
     creds,
@@ -121,7 +141,8 @@ export async function uploadAndAnalyzeReceipt(
 }
 
 export async function processDriveInbox(
-  creds: ApiCredentials
+  creds: ApiCredentials,
+  defaultCentroCusto?: string
 ): Promise<{
   processed: ReceiptItem[];
   errors: Array<{ fileName: string; reason: string }>;
@@ -135,7 +156,7 @@ export async function processDriveInbox(
       remaining: number;
       items: ReceiptItem[];
     }
-  >(creds, 'processInbox');
+  >(creds, 'processInbox', defaultCentroCusto ? { defaultCentroCusto } : {});
   return {
     processed: res.processed || [],
     errors: res.errors || [],
@@ -166,7 +187,7 @@ export async function deleteRemoteItem(
 
 export async function reorderRemoteItems(
   creds: ApiCredentials,
-  params: { orderedIds?: string[]; sortByDate?: boolean }
+  params: { orderedIds?: string[]; sortByDate?: boolean; centroCusto?: string }
 ): Promise<ReceiptItem[]> {
   const res = await callApi<AppsScriptResponse & { items: ReceiptItem[] }>(
     creds,
@@ -192,11 +213,12 @@ export async function fetchReceiptFileBase64(
 
 export async function closeRemoteBatch(
   creds: ApiCredentials,
-  tablePngBase64?: string
+  tablePngBase64?: string,
+  centroCusto?: string
 ): Promise<{ batchFolderUrl: string; items: ReceiptItem[]; history: HistoryBatch[] }> {
   const res = await callApi<
     AppsScriptResponse & { batchFolderUrl: string; items: ReceiptItem[]; history: HistoryBatch[] }
-  >(creds, 'closeBatch', { tablePngBase64 });
+  >(creds, 'closeBatch', { tablePngBase64, centroCusto });
   return {
     batchFolderUrl: res.batchFolderUrl,
     items: res.items || [],
@@ -212,6 +234,19 @@ export async function saveRemoteLabs(
     labs,
   });
   return res.labs;
+}
+
+export async function saveRemoteCompanies(
+  creds: ApiCredentials,
+  companies: CompanyProfile[]
+): Promise<{ companies: CompanyProfile[]; config: AppConfigMap }> {
+  const res = await callApi<
+    AppsScriptResponse & { companies: CompanyProfile[]; config: AppConfigMap }
+  >(creds, 'saveCompanies', { companies });
+  return {
+    companies: res.companies,
+    config: res.config,
+  };
 }
 
 export async function saveRemoteConfig(

@@ -369,8 +369,10 @@ export const SettingsHistoryView: React.FC<SettingsHistoryViewProps> = ({
                 >
                   <div className="section-toolbar">
                     <div>
-                      <div style={{ fontWeight: 700, fontSize: '0.94rem' }}>
-                        {batch.dataFechamento || batch.id} •{' '}
+                      <div style={{ fontWeight: 700, fontSize: '0.94rem', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        {batch.centroCusto && <span className="acred-badge">{batch.centroCusto}</span>}
+                        <span>{batch.dataFechamento || batch.id}</span>
+                        <span>•</span>
                         <span style={{ color: 'var(--cobalt-600)', fontFamily: 'var(--font-mono)' }}>
                           {formatBRL(batch.total)}
                         </span>

@@ -13,12 +13,22 @@ import {
   UploadCloud,
   X,
 } from 'lucide-react';
-import { calculateBatchTotal, formatBRL, padReceiptNum } from '../domain/formatters';
-import type { Laboratory, ReceiptItem } from '../domain/types';
+import {
+  calculateBatchTotal,
+  EXPENSE_CATEGORIES,
+  formatBRL,
+  padReceiptNum,
+  type CostCenterSummary,
+} from '../domain/formatters';
+import type { CompanyProfile, Laboratory, ReceiptItem } from '../domain/types';
 
 interface CurrentBatchViewProps {
   items: ReceiptItem[];
   labs: Laboratory[];
+  companies: CompanyProfile[];
+  costCenterSummaries: CostCenterSummary[];
+  selectedCostCenter: string;
+  onSelectCostCenter: (costCenter: string) => void;
   inboxPendingCount: number;
   inboxFolderUrl: string;
   inboxErrors: Array<{ fileName: string; reason: string }>;
@@ -39,6 +49,10 @@ interface CurrentBatchViewProps {
 export const CurrentBatchView: React.FC<CurrentBatchViewProps> = ({
   items,
   labs,
+  companies,
+  costCenterSummaries,
+  selectedCostCenter,
+  onSelectCostCenter,
   inboxPendingCount,
   inboxFolderUrl,
   inboxErrors,
@@ -60,7 +74,18 @@ export const CurrentBatchView: React.FC<CurrentBatchViewProps> = ({
 
   const total = calculateBatchTotal(items);
   const reviewCount = items.filter((it) => it.status === 'REVISAR' || it.status === 'DUPLICADO?').length;
-  const labNames = Array.from(new Set(labs.map((l) => l.nomePlanilha).filter(Boolean))).sort();
+  const companyNames = Array.from(
+    new Set([
+      ...companies.map((c) => c.nome).filter(Boolean),
+      ...costCenterSummaries.map((s) => s.name).filter(Boolean),
+    ])
+  );
+  const destinationNames = Array.from(
+    new Set([
+      ...labs.map((l) => l.nomePlanilha).filter(Boolean),
+      ...companyNames,
+    ])
+  ).sort();
 
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -72,9 +97,37 @@ export const CurrentBatchView: React.FC<CurrentBatchViewProps> = ({
 
   return (
     <>
+      {costCenterSummaries.length > 0 && (
+        <section className="cost-center-bar" aria-label="Separar lote por empresa / centro de custo">
+          <div className="cost-center-bar-label">Lote por Empresa / Centro de Custo:</div>
+          <div className="cost-center-chips">
+            {costCenterSummaries.map((cc) => {
+              const active = cc.name === selectedCostCenter;
+              return (
+                <button
+                  key={cc.name}
+                  type="button"
+                  className={`cost-center-chip ${active ? 'active' : ''} ${cc.count > 0 ? 'has-items' : ''}`}
+                  onClick={() => onSelectCostCenter(cc.name)}
+                >
+                  <span>{cc.name}</span>
+                  <span className="chip-count">{cc.count}</span>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      <datalist id="expense-categories-list">
+        {EXPENSE_CATEGORIES.map((cat) => (
+          <option key={cat} value={cat} />
+        ))}
+      </datalist>
+
       <section className="summary-strip" aria-label="Resumo do lote atual">
         <div className="metric-box">
-          <span className="metric-label">Total do Lote</span>
+          <span className="metric-label">Total ({selectedCostCenter})</span>
           <span className="metric-value cobalt">{formatBRL(total)}</span>
         </div>
         <div className="metric-box">
@@ -238,7 +291,9 @@ export const CurrentBatchView: React.FC<CurrentBatchViewProps> = ({
       </div>
 
       <div className="section-toolbar">
-        <h2 className="section-heading">Recibos do Lote ({items.length})</h2>
+        <h2 className="section-heading">
+          Recibos — {selectedCostCenter} ({items.length})
+        </h2>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           <button
             id="btn-sort-chronological"
@@ -255,7 +310,9 @@ export const CurrentBatchView: React.FC<CurrentBatchViewProps> = ({
 
       {items.length === 0 ? (
         <div className="surface-card" style={{ textAlign: 'center', padding: '32px 20px', color: 'var(--ink-muted)' }}>
-          Nenhum recibo no lote atual. Envie os prints ou PDFs acima para começar pelo <strong>recibo 01</strong>.
+          Nenhum recibo aberto para <strong>{selectedCostCenter}</strong>. Envie os prints/PDFs acima
+          ou mude o centro de custo nos recibos de outra empresa para começar pelo{' '}
+          <strong>recibo 01</strong>.
         </div>
       ) : (
         <div className="receipt-list">
@@ -264,12 +321,20 @@ export const CurrentBatchView: React.FC<CurrentBatchViewProps> = ({
             const isDup = item.status === 'DUPLICADO?';
             const isRev = item.status === 'REVISAR';
             const equipMissing = !item.equipamentos.trim();
+            const currentCc = item.centroCusto || selectedCostCenter;
+            const currentCategory = item.categoria || 'Calibração';
 
-            const labOptions = labNames.includes(item.empresa)
-              ? labNames
+            const destOptions = destinationNames.includes(item.empresa)
+              ? destinationNames
               : item.empresa
-                ? [item.empresa, ...labNames]
-                : labNames;
+                ? [item.empresa, ...destinationNames]
+                : destinationNames;
+
+            const ccOptions = companyNames.includes(currentCc)
+              ? companyNames
+              : currentCc
+                ? [currentCc, ...companyNames]
+                : companyNames;
 
             return (
               <article
@@ -373,6 +438,39 @@ export const CurrentBatchView: React.FC<CurrentBatchViewProps> = ({
 
                 <div className="receipt-grid">
                   <div className="field-group">
+                    <label className="field-label" htmlFor={`cc-${item.id}`}>
+                      Empresa / Centro de Custo
+                    </label>
+                    <select
+                      id={`cc-${item.id}`}
+                      className="select"
+                      value={currentCc}
+                      onChange={(e) => onUpdateItem({ ...item, centroCusto: e.target.value })}
+                    >
+                      {ccOptions.map((ccName) => (
+                        <option key={ccName} value={ccName}>
+                          {ccName}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="field-group">
+                    <label className="field-label" htmlFor={`cat-${item.id}`}>
+                      Categoria (Calibração / Peças)
+                    </label>
+                    <input
+                      id={`cat-${item.id}`}
+                      type="text"
+                      list="expense-categories-list"
+                      className="input"
+                      placeholder="Calibração, Peças, Filial..."
+                      value={currentCategory}
+                      onChange={(e) => onUpdateItem({ ...item, categoria: e.target.value })}
+                    />
+                  </div>
+
+                  <div className="field-group">
                     <span className="field-label">Tipo</span>
                     <div className="segmented">
                       <button
@@ -407,7 +505,7 @@ export const CurrentBatchView: React.FC<CurrentBatchViewProps> = ({
 
                   <div className="field-group">
                     <label className="field-label" htmlFor={`lab-${item.id}`}>
-                      Laboratório
+                      Laboratório / Destino
                     </label>
                     <select
                       id={`lab-${item.id}`}
@@ -423,7 +521,7 @@ export const CurrentBatchView: React.FC<CurrentBatchViewProps> = ({
                       }
                     >
                       <option value="VERIFICAR">VERIFICAR...</option>
-                      {labOptions.map((name) => (
+                      {destOptions.map((name) => (
                         <option key={name} value={name}>
                           {name}
                         </option>

@@ -244,11 +244,17 @@ export async function renderTableToPng(
     }, 'image/png');
   });
 
+  const safeLabel = label
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-zA-Z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+
   return {
     dataUrl,
     blob,
     base64,
-    fileName: 'Tabela_Reembolso.png',
+    fileName: safeLabel ? `Tabela_Reembolso_${safeLabel}.png` : 'Tabela_Reembolso.png',
     width: totalWidth,
     height: totalHeight,
   };

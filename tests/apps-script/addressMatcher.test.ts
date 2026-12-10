@@ -203,4 +203,84 @@ describe('01_AddressMatcher', () => {
     expect(trip99.empresa).toBe('LAB OMEGA');
     expect(trip99.status).toBe('OK');
   });
+
+  it('classifies multi-company trips and inter-branch transfers with cost center and category', () => {
+    const companies = [
+      {
+        id: 'EMP-1',
+        nome: 'SEDE ALFA',
+        apelidos: 'SEDE, ALFA HQ',
+        endereco: 'Avenida Modelo, 1815 - Distrito Industrial, Campinas - SP, CEP 13000-010',
+        termos: 'modelo, 1815, 13000-010, sede alfa',
+        padrao: true,
+      },
+      {
+        id: 'EMP-2',
+        nome: 'FILIAL OESTE',
+        apelidos: 'OESTE, UNIDADE OESTE',
+        endereco: 'Av. Desembargador Exemplo, 204 - Oeste, São Paulo - SP',
+        termos: 'desembargador exemplo, 204, filial oeste',
+        padrao: false,
+      },
+      {
+        id: 'EMP-3',
+        nome: 'EMPRESA BETA',
+        apelidos: 'BETA AUTO',
+        endereco: 'Rua Balizada Exemplo, 190 - Industrial, Guarulhos - SP, CEP 07000-090',
+        termos: 'balizada exemplo, 190, 07000-090, empresa beta',
+        padrao: false,
+      },
+    ];
+
+    // 1. EMPRESA BETA -> LAB ALFA (Calibração, cost center = EMPRESA BETA)
+    const betaToLab = matcher.classifyTrip(
+      {
+        endereco_origem: 'Rua Balizada Exemplo, 190 - Guarulhos',
+        endereco_destino: 'Rua das Acácias, 406 - Centro, São Paulo',
+        confianca: 'ALTA',
+      },
+      SAMPLE_COMPANY,
+      SAMPLE_LABS,
+      companies
+    );
+    expect(betaToLab.tipo).toBe('ENVIO');
+    expect(betaToLab.centroCusto).toBe('EMPRESA BETA');
+    expect(betaToLab.empresa).toBe('LAB ALFA');
+    expect(betaToLab.categoria).toBe('Calibração');
+    expect(betaToLab.status).toBe('OK');
+
+    // 2. SEDE ALFA -> FILIAL OESTE (Inter-branch transfer, cost center = FILIAL OESTE, category = Peças)
+    const hqToBranch = matcher.classifyTrip(
+      {
+        endereco_origem: 'Av. Modelo, 1815 - Campinas',
+        endereco_destino: 'Av. Desembargador Exemplo, 204 - Oeste',
+        confianca: 'ALTA',
+      },
+      SAMPLE_COMPANY,
+      SAMPLE_LABS,
+      companies
+    );
+    expect(hqToBranch.tipo).toBe('ENVIO');
+    expect(hqToBranch.centroCusto).toBe('FILIAL OESTE');
+    expect(hqToBranch.empresa).toBe('FILIAL OESTE');
+    expect(hqToBranch.categoria).toBe('Peças');
+    expect(hqToBranch.status).toBe('OK');
+
+    // 3. FILIAL OESTE -> SEDE ALFA (Return from branch to HQ, cost center = FILIAL OESTE)
+    const branchToHq = matcher.classifyTrip(
+      {
+        endereco_origem: 'Av. Desembargador Exemplo, 204 - Oeste',
+        endereco_destino: 'Av. Modelo, 1815 - Campinas',
+        confianca: 'ALTA',
+      },
+      SAMPLE_COMPANY,
+      SAMPLE_LABS,
+      companies
+    );
+    expect(branchToHq.tipo).toBe('RETIRADA');
+    expect(branchToHq.centroCusto).toBe('FILIAL OESTE');
+    expect(branchToHq.empresa).toBe('FILIAL OESTE');
+    expect(branchToHq.categoria).toBe('Peças');
+    expect(branchToHq.status).toBe('OK');
+  });
 });

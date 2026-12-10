@@ -45,8 +45,9 @@ function formatDateBrShort(dataIso) {
 
 function buildCbiCellText(item) {
   var tipo = (item.tipo || 'ENVIO').toUpperCase();
+  var categoria = item.categoria ? String(item.categoria).trim() : 'Calibração';
   var ddmm = formatDateBrShort(item.dataIso);
-  var line1 = tipo + '  Calibração' + (ddmm ? ' ' + ddmm : '');
+  var line1 = tipo + '  ' + categoria + (ddmm ? ' ' + ddmm : '');
   var obsExtra = item.obsExtra ? String(item.obsExtra).trim() : '';
   if (obsExtra) {
     line1 += '   ' + obsExtra;
@@ -170,13 +171,23 @@ function parseCbiFirstLine(firstLine, fallbackYear) {
     dataIso = yyyy + '-' + mm + '-' + dd;
   }
 
+  var categoria = 'Calibração';
+  var withoutTipo = text.replace(/^(?:ENVIO|RETIRADA)\b\s*/i, '');
+  if (dateMatch) {
+    var idxDate = withoutTipo.indexOf(dateMatch[0]);
+    if (idxDate > 0) {
+      var catRaw = withoutTipo.slice(0, idxDate).trim();
+      if (catRaw) categoria = catRaw;
+    }
+  }
+
   var obsExtra = '';
   if (dateMatch) {
     var afterDate = text.slice(text.indexOf(dateMatch[0]) + dateMatch[0].length).trim();
     obsExtra = afterDate;
   }
 
-  return { tipo: tipo, dataIso: dataIso, obsExtra: obsExtra };
+  return { tipo: tipo, categoria: categoria, dataIso: dataIso, obsExtra: obsExtra };
 }
 
 function reconcileManualSheetEdits(storedItem, visibleRow) {
@@ -197,6 +208,7 @@ function reconcileManualSheetEdits(storedItem, visibleRow) {
     var fallbackYear = storedItem.dataIso ? String(storedItem.dataIso).slice(0, 4) : String(new Date().getFullYear());
     var parsedFirst = parseCbiFirstLine(lines[0], fallbackYear);
     updated.tipo = parsedFirst.tipo;
+    if (parsedFirst.categoria) updated.categoria = parsedFirst.categoria;
     if (parsedFirst.dataIso) updated.dataIso = parsedFirst.dataIso;
     updated.obsExtra = parsedFirst.obsExtra;
     updated.equipamentos = lines

@@ -29,14 +29,16 @@ export function padReceiptNum(indexOrNum: number | string): string {
 
 export function formatDescriptionHeader(item: ReceiptItem): string {
   const ddmm = formatDateShort(item.dataIso);
-  const base = `${item.tipo} Calibração${ddmm ? ` ${ddmm}` : ''}`;
+  const categoria = item.categoria?.trim() || 'Calibração';
+  const base = `${item.tipo} ${categoria}${ddmm ? ` ${ddmm}` : ''}`;
   const extra = item.obsExtra ? item.obsExtra.trim() : '';
   return extra ? `${base} ${extra}` : base;
 }
 
 export function formatTableCellLines(item: ReceiptItem): { headerLine: string; equipLines: string[] } {
   const ddmm = formatDateShort(item.dataIso);
-  const base = `${item.tipo}  Calibração${ddmm ? ` ${ddmm}` : ''}`;
+  const categoria = item.categoria?.trim() || 'Calibração';
+  const base = `${item.tipo}  ${categoria}${ddmm ? ` ${ddmm}` : ''}`;
   const extra = item.obsExtra ? item.obsExtra.trim() : '';
   const headerLine = extra ? `${base}   ${extra}` : base;
   const equipLines = (item.equipamentos || '')
@@ -78,7 +80,11 @@ export function calculateBatchTotal(items: ReceiptItem[]): number {
 export function buildWhatsAppText(items: ReceiptItem[], companyName = 'EMPRESA'): string {
   const label = companyName.trim() || 'EMPRESA';
   const total = calculateBatchTotal(items);
-  const lines: string[] = [`*Reembolso Calibração — ${label}*`, ''];
+  const allCalibration =
+    items.length === 0 ||
+    items.every((it) => (it.categoria?.trim() || 'Calibração').toLowerCase() === 'calibração');
+  const title = allCalibration ? `*Reembolso Calibração — ${label}*` : `*Reembolso — ${label}*`;
+  const lines: string[] = [title, ''];
 
   items.forEach((item, idx) => {
     const num = item.reciboNum || padReceiptNum(idx + 1);
@@ -195,4 +201,62 @@ export function summarizeInboxResult(
     isError: false,
     message: `${totalProcessed} recibo(s) da pasta 01 - Entrada processados e movidos para o lote!`,
   };
+}
+
+export const EXPENSE_CATEGORIES = [
+  'Calibração',
+  'Peças',
+  'Envio Filial',
+  'Manutenção',
+  'Documentos',
+] as const;
+
+export function resolveItemCostCenter(item: ReceiptItem, defaultCostCenter = 'EMPRESA'): string {
+  const cc = item.centroCusto?.trim();
+  return cc || defaultCostCenter.trim() || 'EMPRESA';
+}
+
+export function filterItemsByCostCenter(
+  items: ReceiptItem[],
+  selectedCostCenter: string,
+  defaultCostCenter = 'EMPRESA'
+): ReceiptItem[] {
+  const target = selectedCostCenter.trim();
+  if (!target) return items;
+  return items.filter((it) => resolveItemCostCenter(it, defaultCostCenter) === target);
+}
+
+export interface CostCenterSummary {
+  name: string;
+  count: number;
+  total: number;
+}
+
+export function getCostCenterSummaries(
+  items: ReceiptItem[],
+  companyNames: string[],
+  defaultCostCenter = 'EMPRESA'
+): CostCenterSummary[] {
+  const orderedNames: string[] = [];
+  const pushUnique = (name: string) => {
+    const clean = name.trim();
+    if (clean && !orderedNames.includes(clean)) {
+      orderedNames.push(clean);
+    }
+  };
+
+  companyNames.forEach(pushUnique);
+  items.forEach((it) => pushUnique(resolveItemCostCenter(it, defaultCostCenter)));
+  if (orderedNames.length === 0) {
+    pushUnique(defaultCostCenter);
+  }
+
+  return orderedNames.map((name) => {
+    const group = filterItemsByCostCenter(items, name, defaultCostCenter);
+    return {
+      name,
+      count: group.length,
+      total: calculateBatchTotal(group),
+    };
+  });
 }

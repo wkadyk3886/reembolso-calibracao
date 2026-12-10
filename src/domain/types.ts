@@ -23,6 +23,18 @@ export interface ReceiptItem {
   mimeType: string;
   driveFileUrl: string;
   snapshotCbi?: string;
+  centroCusto?: string;
+  categoria?: string;
+}
+
+export interface CompanyProfile {
+  id: string;
+  nome: string;
+  apelidos: string;
+  endereco: string;
+  termos: string;
+  padrao: boolean;
+  observacoes: string;
 }
 
 export interface Laboratory {
@@ -56,6 +68,7 @@ export interface HistoryBatch {
   total: number;
   qtdRecibos: number;
   pastaDriveUrl: string;
+  centroCusto?: string;
   itens: HistoryBatchItem[];
 }
 
@@ -88,6 +101,7 @@ export interface ApiCredentials {
 export interface AppRemoteState {
   items: ReceiptItem[];
   labs: Laboratory[];
+  companies: CompanyProfile[];
   history: HistoryBatch[];
   config: AppConfigMap;
   inboxPendingCount: number;

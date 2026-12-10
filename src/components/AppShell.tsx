@@ -28,7 +28,7 @@ interface AppShellProps {
 const TAB_TITLES: Record<NavTab, string> = {
   lote: 'Lote Atual de Reembolso',
   whatsapp: 'Preparar Envio no WhatsApp',
-  labs: 'Laboratórios e Endereço Base',
+  labs: 'Empresas, Filiais e Laboratórios',
   config: 'Configurações e Histórico',
 };
 
@@ -60,8 +60,8 @@ export const AppShell: React.FC<AppShellProps> = ({
     },
     {
       id: 'labs',
-      label: 'Laboratórios',
-      shortLabel: 'Labs',
+      label: 'Empresas & Labs',
+      shortLabel: 'Empresas',
       icon: <Building2 size={18} />,
     },
     {

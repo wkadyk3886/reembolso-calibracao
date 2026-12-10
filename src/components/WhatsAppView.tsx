@@ -17,6 +17,7 @@ import {
   calculateBatchTotal,
   formatBRL,
   hasBlockingDuplicates,
+  type CostCenterSummary,
 } from '../domain/formatters';
 import {
   collectReceiptFiles,
@@ -30,6 +31,9 @@ import type { ApiCredentials, ReceiptItem, TableLayoutMode } from '../domain/typ
 interface WhatsAppViewProps {
   items: ReceiptItem[];
   companyName: string;
+  costCenterSummaries: CostCenterSummary[];
+  selectedCostCenter: string;
+  onSelectCostCenter: (costCenter: string) => void;
   loteFolderUrl: string;
   creds: ApiCredentials | null;
   isDemo: boolean;
@@ -42,6 +46,9 @@ interface WhatsAppViewProps {
 export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
   items,
   companyName,
+  costCenterSummaries,
+  selectedCostCenter,
+  onSelectCostCenter,
   loteFolderUrl,
   creds,
   isDemo,
@@ -58,9 +65,16 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
   const [bundleProgress, setBundleProgress] = useState<string | null>(null);
   const [showArchiveModal, setShowArchiveModal] = useState(false);
 
+  const activeCompanyLabel = selectedCostCenter || companyName;
+
+  useEffect(() => {
+    setIsMessageEdited(false);
+    setCustomMessage('');
+  }, [activeCompanyLabel]);
+
   const generatedMessage = useMemo(
-    () => buildWhatsAppText(items, companyName),
-    [items, companyName]
+    () => buildWhatsAppText(items, activeCompanyLabel),
+    [items, activeCompanyLabel]
   );
 
   const activeMessage = isMessageEdited ? customMessage : generatedMessage;
@@ -69,7 +83,7 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
 
   useEffect(() => {
     let cancelled = false;
-    renderTableToPng(items, companyName, layoutMode)
+    renderTableToPng(items, activeCompanyLabel, layoutMode)
       .then((res) => {
         if (!cancelled) setRenderedImg(res);
       })
@@ -79,7 +93,7 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [items, companyName, layoutMode]);
+  }, [items, activeCompanyLabel, layoutMode]);
 
   const handleCopyText = async () => {
     try {
@@ -95,7 +109,7 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
   const handleDownloadPng = () => {
     if (!renderedImg) return;
     triggerBlobDownload(renderedImg.blob, renderedImg.fileName);
-    onNotify('Imagem da tabela baixada (Tabela_Reembolso.png).');
+    onNotify(`Imagem da tabela baixada (${renderedImg.fileName}).`);
   };
 
   const handleShareMobile = async () => {
@@ -139,6 +153,28 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
 
   return (
     <>
+      {costCenterSummaries.length > 0 && (
+        <section className="cost-center-bar" aria-label="Escolher lote por empresa para envio">
+          <div className="cost-center-bar-label">Lote para Envio ({activeCompanyLabel}):</div>
+          <div className="cost-center-chips">
+            {costCenterSummaries.map((cc) => {
+              const active = cc.name === activeCompanyLabel;
+              return (
+                <button
+                  key={cc.name}
+                  type="button"
+                  className={`cost-center-chip ${active ? 'active' : ''} ${cc.count > 0 ? 'has-items' : ''}`}
+                  onClick={() => onSelectCostCenter(cc.name)}
+                >
+                  <span>{cc.name}</span>
+                  <span className="chip-count">{cc.count}</span>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {blockedByDup && (
         <div className="banner crimson" role="alert">
           <div className="banner-text">
@@ -310,8 +346,8 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
             }}
           >
             <div style={{ fontSize: '0.82rem', color: 'var(--ink-muted)' }}>
-              Já enviou a cobrança de <strong>{formatBRL(total)}</strong>? Arquive este lote para
-              começar o próximo no <strong>recibo 01</strong>.
+              Já enviou a cobrança de <strong>{formatBRL(total)}</strong> ({activeCompanyLabel})?
+              Arquive apenas este lote para começar o próximo no <strong>recibo 01</strong>.
             </div>
             <button
               id="btn-open-close-batch"
@@ -321,7 +357,7 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
               onClick={() => setShowArchiveModal(true)}
             >
               <Archive size={16} />
-              Fechar Lote e Arquivar
+              Fechar Lote ({activeCompanyLabel})
             </button>
           </div>
         </section>
@@ -332,14 +368,14 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
           <div className="modal-panel">
             <div className="modal-header">
               <h3 id="modal-close-title" className="modal-title">
-                Fechar Lote Atual e Arquivar?
+                Fechar Lote de {activeCompanyLabel} e Arquivar?
               </h3>
             </div>
             <p style={{ margin: 0, fontSize: '0.9rem', color: 'var(--ink-secondary)' }}>
-              Isso irá arquivar os <strong>{items.length}</strong> recibos (total{' '}
-              <strong>{formatBRL(total)}</strong>) e a tabela gerada em{' '}
-              <strong>03 - Histórico Enviados</strong>, gravar na aba <strong>Histórico</strong> e
-              zerar o lote atual para o próximo envio começar do <strong>recibo 01</strong>.
+              Isso irá arquivar os <strong>{items.length}</strong> recibos de{' '}
+              <strong>{activeCompanyLabel}</strong> (total <strong>{formatBRL(total)}</strong>) em{' '}
+              <strong>03 - Histórico Enviados</strong> e gravar na aba <strong>Histórico</strong>.
+              Os lotes abertos de outras empresas continuam intactos.
             </p>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
               <button

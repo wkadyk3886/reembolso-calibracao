@@ -56,7 +56,7 @@ function stripMarkdownJson(rawText) {
   return s;
 }
 
-function buildGeminiPrompt(companyConfig, labs) {
+function buildGeminiPrompt(companyConfig, labs, companies) {
   var now = new Date();
   var currentYear = now.getFullYear();
   var todayIso =
@@ -65,6 +65,28 @@ function buildGeminiPrompt(companyConfig, labs) {
     padTwoDigits(now.getMonth() + 1) +
     '-' +
     padTwoDigits(now.getDate());
+
+  var companiesSummary = [];
+  if (companies && companies.length > 0) {
+    for (var c = 0; c < companies.length; c++) {
+      var comp = companies[c];
+      companiesSummary.push(
+        '- ' +
+          comp.nome +
+          (comp.padrao ? ' [SEDE/PADRÃO]' : '') +
+          (comp.apelidos ? ' (apelidos: ' + comp.apelidos + ')' : '') +
+          (comp.endereco ? ' | Endereço: ' + comp.endereco : '')
+      );
+    }
+  } else {
+    companiesSummary.push(
+      '- ' +
+        ((companyConfig && companyConfig.nome) || 'Empresa') +
+        ' | Endereço: ' +
+        ((companyConfig && companyConfig.endereco) || 'Não informado') +
+        (companyConfig && companyConfig.termos ? ' | Termos: ' + companyConfig.termos : '')
+    );
+  }
 
   var labsSummary = [];
   for (var i = 0; i < labs.length; i++) {
@@ -81,10 +103,8 @@ function buildGeminiPrompt(companyConfig, labs) {
     'Você é um assistente especialista em extração de dados de recibos e comprovantes de entregas no Brasil (Uber Envios / Uber Flash / 99 Moto / 99 Entrega).',
     'Data de referência de hoje: ' + todayIso + ' (ano atual: ' + currentYear + ').',
     '',
-    'EMPRESA SOLICITANTE (origem nos ENVIOS, destino nas RETIRADAS):',
-    '- Nome: ' + (companyConfig.nome || 'Empresa'),
-    '- Endereço cadastrado: ' + (companyConfig.endereco || 'Não informado'),
-    '- Termos de reconhecimento: ' + (companyConfig.termos || ''),
+    'EMPRESAS / FILIAIS / CENTROS DE CUSTO DO GRUPO:',
+    companiesSummary.join('\n'),
     '',
     'LABORATÓRIOS DE CALIBRAÇÃO CONHECIDOS:',
     labsSummary.join('\n'),
@@ -99,11 +119,13 @@ function buildGeminiPrompt(companyConfig, labs) {
     '3. hora: formato HH:MM (24h). Se não houver horário visível, retorne "".',
     '4. valor: número decimal correspondente ao TOTAL FINAL PAGO (ex: 18.25). Ignore subtotal riscado antes de desconto/cupom se houver valor final pago.',
     '5. endereco_origem e endereco_destino: copie LITERALMENTE os endereços de coleta (partida/origem) e entrega (chegada/destino) que aparecem no comprovante.',
-    '6. tipo_sugerido: "ENVIO" se saiu da empresa solicitante para um laboratório; "RETIRADA" se saiu de um laboratório para a empresa solicitante; "INDEFINIDO" se não der para saber.',
-    '7. laboratorio_sugerido: nomePlanilha do laboratório identificado pelo endereço ou texto do recibo, ou "" se desconhecido.',
-    '8. observacao_equipamentos: extraia APENAS descrições de equipamentos/itens/observações que estejam VISIVELMENTE escritas no comprovante (ex.: campo de observações, notas para o entregador, nome do item). Se NÃO houver nenhuma observação ou equipamento escrito no recibo, retorne EXATAMENTE "" — NUNCA invente ou presuma equipamentos.',
-    '9. confianca: "ALTA", "MEDIA" ou "BAIXA".',
-    '10. motivo_revisao: explique brevemente qualquer dúvida (valor ilegível, endereço cortado, imagem borrada), ou "" se tudo estiver claro.',
+    '6. tipo_sugerido: "ENVIO" se saiu de uma empresa/sede para um laboratório ou filial; "RETIRADA" se voltou de um laboratório/fornecedor/filial para a sede; "INDEFINIDO" se não der para saber.',
+    '7. laboratorio_sugerido: nomePlanilha do laboratório (ou nome da filial/fornecedor de destino/origem) identificado no recibo, ou "" se desconhecido.',
+    '8. centro_custo_sugerido: nome da empresa/filial do grupo responsável pelo centro de custo da corrida (ex.: nome de uma das empresas listadas acima), ou "" se não houver indicação.',
+    '9. categoria_sugerida: "Calibração" se for envio/retirada de equipamento em laboratório; "Peças" se for busca/envio de peças ou transferência entre filiais; ou outra categoria curta ("Filial", "Documentos") conforme o contexto. Se na dúvida com laboratório, use "Calibração".',
+    '10. observacao_equipamentos: extraia APENAS descrições de equipamentos/peças/itens/observações que estejam VISIVELMENTE escritas no comprovante. Se NÃO houver nenhuma observação escrita no recibo, retorne EXATAMENTE "" — NUNCA invente ou presuma itens.',
+    '11. confianca: "ALTA", "MEDIA" ou "BAIXA".',
+    '12. motivo_revisao: explique brevemente qualquer dúvida (valor ilegível, endereço cortado, imagem borrada), ou "" se tudo estiver claro.',
   ].join('\n');
 }
 
@@ -125,6 +147,8 @@ function getGeminiResponseSchema() {
         enum: ['ENVIO', 'RETIRADA', 'INDEFINIDO'],
       },
       laboratorio_sugerido: { type: 'STRING' },
+      centro_custo_sugerido: { type: 'STRING' },
+      categoria_sugerida: { type: 'STRING' },
       observacao_equipamentos: { type: 'STRING' },
       confianca: {
         type: 'STRING',
@@ -141,6 +165,8 @@ function getGeminiResponseSchema() {
       'endereco_destino',
       'tipo_sugerido',
       'laboratorio_sugerido',
+      'centro_custo_sugerido',
+      'categoria_sugerida',
       'observacao_equipamentos',
       'confianca',
       'motivo_revisao',
@@ -148,7 +174,7 @@ function getGeminiResponseSchema() {
   };
 }
 
-function buildGeminiRequestPayload(base64Data, mimeType, companyConfig, labs) {
+function buildGeminiRequestPayload(base64Data, mimeType, companyConfig, labs, companies) {
   return {
     contents: [
       {
@@ -161,7 +187,7 @@ function buildGeminiRequestPayload(base64Data, mimeType, companyConfig, labs) {
             },
           },
           {
-            text: buildGeminiPrompt(companyConfig, labs),
+            text: buildGeminiPrompt(companyConfig, labs, companies),
           },
         ],
       },
@@ -289,13 +315,13 @@ function callGeminiGenerateContent(candidateModels, apiKey, payload) {
   throw lastError || new Error('Falha ao consultar API Gemini.');
 }
 
-function analyzeReceiptWithGemini(base64Data, mimeType, apiKey, model, companyConfig, labs) {
+function analyzeReceiptWithGemini(base64Data, mimeType, apiKey, model, companyConfig, labs, companies) {
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY não configurada nas Propriedades do Script.');
   }
 
   var candidateModels = buildGeminiCandidateModels(model);
-  var payload = buildGeminiRequestPayload(base64Data, mimeType, companyConfig, labs);
+  var payload = buildGeminiRequestPayload(base64Data, mimeType, companyConfig, labs, companies);
   var res = callGeminiGenerateContent(candidateModels, apiKey, payload);
   var cleanJson = stripMarkdownJson(res.text);
   return JSON.parse(cleanJson);

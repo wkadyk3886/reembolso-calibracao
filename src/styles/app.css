@@ -293,6 +293,78 @@ a:hover {
   padding: 18px 20px;
 }
 
+/* Cost Center / Company Selector Bar */
+.cost-center-bar {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-xs);
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cost-center-bar-label {
+  font-size: 0.74rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-muted);
+}
+
+.cost-center-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.cost-center-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-size: 0.82rem;
+  font-weight: 600;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.cost-center-chip:hover {
+  background: var(--bg-muted);
+  color: var(--ink-primary);
+}
+
+.cost-center-chip.has-items {
+  border-color: var(--cobalt-100);
+  background: var(--cobalt-50);
+  color: var(--cobalt-700);
+}
+
+.cost-center-chip.active {
+  background: var(--cobalt-600);
+  border-color: var(--cobalt-600);
+  color: #fff;
+}
+
+.chip-count {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.1);
+  color: inherit;
+}
+
+.cost-center-chip.active .chip-count {
+  background: rgba(255, 255, 255, 0.24);
+  color: #fff;
+}
+
 .summary-strip {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

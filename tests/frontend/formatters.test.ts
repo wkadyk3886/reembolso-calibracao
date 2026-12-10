@@ -8,6 +8,8 @@ import {
   hasBlockingDuplicates,
   getMigratedGeminiModel,
   summarizeInboxResult,
+  filterItemsByCostCenter,
+  getCostCenterSummaries,
 } from '../../src/domain/formatters';
 import type { ReceiptItem } from '../../src/domain/types';
 
@@ -168,5 +170,31 @@ describe('frontend domain formatters', () => {
     const empty = summarizeInboxResult(0, []);
     expect(empty.isError).toBe(false);
     expect(empty.message).toContain('Nenhum arquivo compatível');
+  });
+
+  it('filters and summarizes batches separately per cost center and formats custom categories', () => {
+    const multiItems: ReceiptItem[] = [
+      { ...SAMPLE_ITEMS[0], centroCusto: 'EMPRESA A', categoria: 'Calibração', valor: 20 },
+      { ...SAMPLE_ITEMS[1], centroCusto: 'EMPRESA B', categoria: 'Peças', valor: 45.5 },
+    ];
+
+    const onlyA = filterItemsByCostCenter(multiItems, 'EMPRESA A', 'EMPRESA A');
+    expect(onlyA).toHaveLength(1);
+    expect(onlyA[0].id).toBe('1');
+
+    const onlyB = filterItemsByCostCenter(multiItems, 'EMPRESA B', 'EMPRESA A');
+    expect(onlyB).toHaveLength(1);
+    expect(onlyB[0].id).toBe('2');
+
+    const summaries = getCostCenterSummaries(multiItems, ['EMPRESA A', 'EMPRESA B', 'EMPRESA C'], 'EMPRESA A');
+    expect(summaries).toEqual([
+      { name: 'EMPRESA A', count: 1, total: 20 },
+      { name: 'EMPRESA B', count: 1, total: 45.5 },
+      { name: 'EMPRESA C', count: 0, total: 0 },
+    ]);
+
+    const waMsgB = buildWhatsAppText(onlyB, 'EMPRESA B');
+    expect(waMsgB).toContain('*Reembolso — EMPRESA B*');
+    expect(waMsgB).toContain('RETIRADA Peças 02/03');
   });
 });

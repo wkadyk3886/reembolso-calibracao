@@ -3,6 +3,7 @@
 var SHEET_NAMES = {
   ATUAL: 'Reembolso Atual',
   LABS: 'Laboratórios',
+  COMPANIES: 'Empresas',
   HISTORICO: 'Histórico',
   CONFIG: 'Configurações',
 };
@@ -38,6 +39,7 @@ function onOpen() {
     .addItem('4. Processar Pasta Entrada', 'processarEntradaManual')
     .addItem('5. Reordenar e Renomear Recibos', 'reordenarPlanilhaManual')
     .addItem('6. Testar API Gemini', 'testarGeminiManual')
+    .addItem('7. Importar Empresas do Drive', 'importarEmpresasDoDriveManual')
     .addToUi();
 }
 
@@ -294,7 +296,7 @@ function ensureLabsSheet(ss) {
 }
 
 function ensureHistorySheet(ss) {
-  return ensureSheet(ss, SHEET_NAMES.HISTORICO, [
+  var sheet = ensureSheet(ss, SHEET_NAMES.HISTORICO, [
     'ID Lote',
     'Data Fechamento',
     'Total Lote',
@@ -309,7 +311,140 @@ function ensureHistorySheet(ss) {
     'Hora',
     'Fingerprint',
     'Link Recibo',
+    'Centro de Custo',
   ]);
+  if (sheet.getLastColumn() < 15) {
+    sheet.getRange(1, 15).setValue('Centro de Custo');
+  }
+  return sheet;
+}
+
+function ensureCompaniesSheet(ss) {
+  return ensureSheet(ss, SHEET_NAMES.COMPANIES, [
+    'ID',
+    'Nome',
+    'Apelidos',
+    'Endereço',
+    'Termos Endereço',
+    'Padrão',
+    'Observações',
+  ]);
+}
+
+function tryLoadCompaniesJsonFromDrive(ss) {
+  try {
+    var folders = ensureFolderStructure(ss);
+    var searchFolders = [folders.root];
+    var subIter = folders.root.getFoldersByName('Configuracao Apps Script');
+    if (subIter.hasNext()) {
+      searchFolders.unshift(subIter.next());
+    }
+    for (var i = 0; i < searchFolders.length; i++) {
+      var files = searchFolders[i].getFilesByName('empresas_filiais.json');
+      if (files.hasNext()) {
+        var raw = files.next().getBlob().getDataAsString('UTF-8');
+        var parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return parsed;
+        }
+      }
+    }
+  } catch (e) {
+    // ignore optional seed file errors
+  }
+  return null;
+}
+
+function readCompanies(ss) {
+  var sheet = ensureCompaniesSheet(ss);
+  var lastRow = sheet.getLastRow();
+  if (lastRow < 2) {
+    var seeded = tryLoadCompaniesJsonFromDrive(ss);
+    if (seeded && seeded.length > 0) {
+      writeCompanies(ss, seeded);
+      lastRow = sheet.getLastRow();
+    } else {
+      var cfg = getConfigMap(ss);
+      var fallback = [
+        {
+          id: 'EMP-01',
+          nome: cfg.EMPRESA_NOME || 'EMPRESA',
+          apelidos: cfg.EMPRESA_NOME || '',
+          endereco: cfg.EMPRESA_ENDERECO || '',
+          termos: cfg.EMPRESA_TERMOS || '',
+          padrao: true,
+          observacoes: 'Empresa principal importada das Configurações',
+        },
+      ];
+      writeCompanies(ss, fallback);
+      return fallback;
+    }
+  }
+
+  var values = sheet.getRange(2, 1, Math.max(1, sheet.getLastRow() - 1), 7).getValues();
+  var companies = [];
+  for (var i = 0; i < values.length; i++) {
+    var row = values[i];
+    var nome = String(row[1] || '').trim();
+    if (!nome) continue;
+    var padraoRaw = String(row[5] || '').trim().toUpperCase();
+    companies.push({
+      id: String(row[0] || 'EMP-' + (i + 1)).trim(),
+      nome: nome,
+      apelidos: String(row[2] || '').trim(),
+      endereco: String(row[3] || '').trim(),
+      termos: String(row[4] || '').trim(),
+      padrao: padraoRaw === 'SIM' || padraoRaw === 'TRUE' || padraoRaw === '1',
+      observacoes: String(row[6] || '').trim(),
+    });
+  }
+  return companies;
+}
+
+function writeCompanies(ss, companies) {
+  var sheet = ensureCompaniesSheet(ss);
+  var lastRow = sheet.getLastRow();
+  if (lastRow >= 2) {
+    sheet.getRange(2, 1, lastRow - 1, 7).clearContent();
+  }
+  if (!companies || companies.length === 0) return;
+
+  var rows = [];
+  var defaultCompany = null;
+  for (var i = 0; i < companies.length; i++) {
+    var c = companies[i];
+    var isDefault = Boolean(c.padrao);
+    if (isDefault && !defaultCompany) defaultCompany = c;
+    rows.push([
+      c.id || 'EMP-' + (i + 1),
+      String(c.nome || '').trim(),
+      String(c.apelidos || '').trim(),
+      String(c.endereco || '').trim(),
+      String(c.termos || '').trim(),
+      isDefault ? 'SIM' : '',
+      String(c.observacoes || '').trim(),
+    ]);
+  }
+  sheet.getRange(2, 1, rows.length, 7).setValues(rows);
+
+  if (!defaultCompany) defaultCompany = companies[0];
+  if (defaultCompany && defaultCompany.nome) {
+    setConfigKeys(ss, {
+      EMPRESA_NOME: String(defaultCompany.nome).trim(),
+      EMPRESA_ENDERECO: String(defaultCompany.endereco || '').trim(),
+      EMPRESA_TERMOS: String(defaultCompany.termos || '').trim(),
+    });
+  }
+}
+
+function getDefaultCompanyName(companies, config) {
+  if (companies && companies.length > 0) {
+    for (var i = 0; i < companies.length; i++) {
+      if (companies[i].padrao && companies[i].nome) return companies[i].nome;
+    }
+    if (companies[0].nome) return companies[0].nome;
+  }
+  return (config && config.EMPRESA_NOME) || 'EMPRESA';
 }
 
 function readLabs(ss) {
@@ -372,7 +507,9 @@ function readHistoryAndFingerprints(ss) {
   var lastRow = sheet.getLastRow();
   if (lastRow < 2) return { batches: [], fingerprints: [] };
 
-  var rows = sheet.getRange(2, 1, lastRow - 1, 14).getValues();
+  var numCols = Math.max(15, sheet.getLastColumn());
+  var rows = sheet.getRange(2, 1, lastRow - 1, numCols).getValues();
+  var config = getConfigMap(ss);
   var batchesMap = {};
   var batchesOrder = [];
   var fingerprints = [];
@@ -392,6 +529,7 @@ function readHistoryAndFingerprints(ss) {
         total: parseBrazilianCurrency(r[2]),
         qtdRecibos: parseInt(r[3], 10) || 0,
         pastaDriveUrl: String(r[4] || ''),
+        centroCusto: String(r[14] || config.EMPRESA_NOME || 'EMPRESA').trim(),
         itens: [],
       };
       batchesOrder.push(batchesMap[batchId]);
@@ -436,6 +574,8 @@ function ensureAtualHeaders(sheet, companyName) {
     'MIME Type',
     'Link Arquivo',
     'Snapshot CBI',
+    'Centro de Custo',
+    'Categoria',
   ];
   sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
   sheet
@@ -450,7 +590,7 @@ function ensureAtualHeaders(sheet, companyName) {
     .setBorder(true, true, true, true, true, true, '#000000', SpreadsheetApp.BorderStyle.SOLID);
   sheet.getRange(1, 2).setHorizontalAlignment('left');
   sheet
-    .getRange(1, 7, 1, 15)
+    .getRange(1, 7, 1, 17)
     .setFontSize(9)
     .setFontWeight('bold')
     .setBackground('#F1F5F9')
@@ -463,10 +603,11 @@ function readCurrentItems(ss, persistManualEdits) {
   var lastRow = sheet.getLastRow();
   if (lastRow < 2) return [];
 
-  var numCols = Math.max(21, sheet.getLastColumn());
+  var numCols = Math.max(23, sheet.getLastColumn());
   var rows = sheet.getRange(2, 1, lastRow - 1, numCols).getValues();
   var items = [];
   var anyChanged = false;
+  var defaultCc = config.EMPRESA_NOME || 'EMPRESA';
 
   for (var i = 0; i < rows.length; i++) {
     var r = rows[i];
@@ -504,6 +645,8 @@ function readCurrentItems(ss, persistManualEdits) {
       mimeType: String(r[18] || '').trim(),
       driveFileUrl: String(r[19] || '').trim(),
       snapshotCbi: String(r[20] || '').trim(),
+      centroCusto: String(r[21] || defaultCc).trim() || defaultCc,
+      categoria: String(r[22] || 'Calibração').trim() || 'Calibração',
     };
 
     var reconciled = reconcileManualSheetEdits(stored, {
@@ -527,12 +670,13 @@ function readCurrentItems(ss, persistManualEdits) {
 
 function writeCurrentItems(ss, items) {
   var config = getConfigMap(ss);
-  var sheet = ensureSheet(ss, SHEET_NAMES.ATUAL, ['RECIBO', config.EMPRESA_NOME, 'empresa', 'SERVIÇO', 'VALOR']);
-  ensureAtualHeaders(sheet, config.EMPRESA_NOME);
+  var defaultCc = config.EMPRESA_NOME || 'EMPRESA';
+  var sheet = ensureSheet(ss, SHEET_NAMES.ATUAL, ['RECIBO', defaultCc, 'empresa', 'SERVIÇO', 'VALOR']);
+  ensureAtualHeaders(sheet, defaultCc);
 
   var maxRows = Math.max(sheet.getLastRow(), items.length + 5);
   if (maxRows >= 2) {
-    var clearRange = sheet.getRange(2, 1, maxRows - 1, 21);
+    var clearRange = sheet.getRange(2, 1, maxRows - 1, 23);
     clearRange.clearContent();
     clearRange.clearFormat();
     clearRange.setBorder(false, false, false, false, false, false);
@@ -540,9 +684,14 @@ function writeCurrentItems(ss, items) {
 
   if (items.length > 0) {
     var matrix = [];
+    var ccCounters = {};
     for (var i = 0; i < items.length; i++) {
       var item = items[i];
-      var num = formatReceiptNumber(i + 1);
+      var cc = String(item.centroCusto || defaultCc).trim() || defaultCc;
+      item.centroCusto = cc;
+      item.categoria = String(item.categoria || 'Calibração').trim() || 'Calibração';
+      ccCounters[cc] = (ccCounters[cc] || 0) + 1;
+      var num = formatReceiptNumber(ccCounters[cc]);
       item.reciboNum = num;
       var cbiText = buildCbiCellText(item);
       item.snapshotCbi = cbiText;
@@ -570,10 +719,12 @@ function writeCurrentItems(ss, items) {
         item.mimeType || '',
         item.driveFileUrl || '',
         cbiText,
+        cc,
+        item.categoria,
       ]);
     }
 
-    var dataRange = sheet.getRange(2, 1, matrix.length, 21);
+    var dataRange = sheet.getRange(2, 1, matrix.length, 23);
     dataRange.setValues(matrix);
 
     // Format Cols A-E cleanly matching user's Excel table
@@ -605,7 +756,7 @@ function writeCurrentItems(ss, items) {
       }
     }
 
-    sheet.getRange(2, 7, matrix.length, 15).setFontSize(9).setFontColor('#475569');
+    sheet.getRange(2, 7, matrix.length, 17).setFontSize(9).setFontColor('#475569');
   }
 
   // Write TOTAL row
@@ -630,7 +781,19 @@ function writeCurrentItems(ss, items) {
   return items;
 }
 
-function executeTwoPassRename(loteFolder, items, prefix) {
+function sanitizeFolderSegment(name) {
+  return String(name || 'EMPRESA')
+    .replace(/[\\/:*?"<>|]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim() || 'EMPRESA';
+}
+
+function getCostCenterSubfolder(loteFolder, centroCusto) {
+  var safeName = sanitizeFolderSegment(centroCusto);
+  return getOrCreateSubfolder(loteFolder, safeName);
+}
+
+function executeTwoPassRename(targetFolder, items, prefix) {
   var plan = computeTwoPassRenamePlan(items, prefix);
   var i;
   for (i = 0; i < plan.pass1.length; i++) {
@@ -647,8 +810,7 @@ function executeTwoPassRename(loteFolder, items, prefix) {
         var f = DriveApp.getFileById(step.fileId);
         f.setName(step.finalName);
         if (f.getParents().hasNext()) {
-          // Ensure it lives inside loteFolder
-          f.moveTo(loteFolder);
+          f.moveTo(targetFolder);
         }
       } catch (e2) {
         // ignore
@@ -658,6 +820,26 @@ function executeTwoPassRename(loteFolder, items, prefix) {
       items[i].reciboNum = step.reciboNum;
       items[i].nomeArquivo = step.finalName;
     }
+  }
+  return items;
+}
+
+function renumberAndMoveByCostCenter(loteFolder, items, defaultCostCenter, prefix) {
+  var groups = {};
+  var order = [];
+  for (var i = 0; i < items.length; i++) {
+    var cc = String(items[i].centroCusto || defaultCostCenter || 'EMPRESA').trim() || 'EMPRESA';
+    items[i].centroCusto = cc;
+    if (!groups[cc]) {
+      groups[cc] = [];
+      order.push(cc);
+    }
+    groups[cc].push(items[i]);
+  }
+  for (var g = 0; g < order.length; g++) {
+    var ccName = order[g];
+    var subFolder = getCostCenterSubfolder(loteFolder, ccName);
+    executeTwoPassRename(subFolder, groups[ccName], prefix);
   }
   return items;
 }
@@ -674,7 +856,29 @@ function countInboxPending(entradaFolder) {
   return count;
 }
 
-function ingestBlob(ss, folders, config, labs, currentItems, historyFingerprints, blob, originalName, mimeType) {
+function countItemsForCostCenter(items, cc, defaultCc) {
+  var target = String(cc || defaultCc || 'EMPRESA').trim();
+  var c = 0;
+  for (var i = 0; i < items.length; i++) {
+    var itemCc = String(items[i].centroCusto || defaultCc || 'EMPRESA').trim();
+    if (itemCc === target) c++;
+  }
+  return c;
+}
+
+function ingestBlob(
+  ss,
+  folders,
+  config,
+  labs,
+  companies,
+  currentItems,
+  historyFingerprints,
+  blob,
+  originalName,
+  mimeType,
+  preferredCostCenter
+) {
   var apiKey = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
   if (!apiKey) {
     throw new Error('Chave GEMINI_API_KEY não configurada na planilha. Abra Extensões > Apps Script ou o menu Reembolso Calibração.');
@@ -694,10 +898,18 @@ function ingestBlob(ss, folders, config, labs, currentItems, historyFingerprints
     apiKey,
     config.MODELO_GEMINI || defaultModel,
     companyConfig,
-    labs
+    labs,
+    companies
   );
 
-  var classification = classifyTrip(aiData, companyConfig, labs);
+  var classification = classifyTrip(aiData, companyConfig, labs, companies);
+  var defaultCc = getDefaultCompanyName(companies, config);
+  var centroCusto = classification.centroCusto || defaultCc;
+  if (preferredCostCenter && centroCusto === defaultCc && preferredCostCenter !== defaultCc) {
+    centroCusto = preferredCostCenter;
+  }
+  var categoria = classification.categoria || 'Calibração';
+
   var servico = normalizeServiceName(aiData.plataforma || 'UBER ENVIOS');
   var valor = parseBrazilianCurrency(aiData.valor);
   var dataIso = aiData.data_iso || Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
@@ -722,10 +934,11 @@ function ingestBlob(ss, folders, config, labs, currentItems, historyFingerprints
     motivo = (motivo ? motivo + ' | ' : '') + 'Possível duplicata: ' + dupLabel;
   }
 
-  var nextNum = currentItems.length + 1;
+  var nextNum = countItemsForCostCenter(currentItems, centroCusto, defaultCc) + 1;
   var finalName = buildRenamedFilename(nextNum, originalName, mimeType, config.PREFIXO_RECIBO || 'recibo ');
   blob.setName(finalName);
-  var createdFile = folders.lote.createFile(blob);
+  var targetSubfolder = getCostCenterSubfolder(folders.lote, centroCusto);
+  var createdFile = targetSubfolder.createFile(blob);
 
   return {
     id: Utilities.getUuid(),
@@ -747,12 +960,15 @@ function ingestBlob(ss, folders, config, labs, currentItems, historyFingerprints
     mimeType: mimeType,
     driveFileUrl: createdFile.getUrl(),
     snapshotCbi: '',
+    centroCusto: centroCusto,
+    categoria: categoria,
   };
 }
 
 function buildStateResponse(ss) {
   var config = getConfigMap(ss);
   var folders = ensureFolderStructure(ss);
+  var companies = readCompanies(ss);
   var items = readCurrentItems(ss, true);
   var labs = readLabs(ss);
   var hist = readHistoryAndFingerprints(ss);
@@ -762,6 +978,7 @@ function buildStateResponse(ss) {
     ok: true,
     items: items,
     labs: labs,
+    companies: companies,
     history: hist.batches,
     config: config,
     inboxPendingCount: countInboxPending(folders.entrada),
@@ -795,12 +1012,26 @@ function handleUploadAndAnalyze(ss, payload) {
 
   var folders = ensureFolderStructure(ss);
   var config = getConfigMap(ss);
+  var companies = readCompanies(ss);
   var labs = readLabs(ss);
   var items = readCurrentItems(ss, true);
   var hist = readHistoryAndFingerprints(ss);
 
   var blob = Utilities.newBlob(bytes, mimeType, fileName);
-  var newItem = ingestBlob(ss, folders, config, labs, items, hist.fingerprints, blob, fileName, mimeType);
+  var preferredCc = payload.defaultCentroCusto ? String(payload.defaultCentroCusto).trim() : '';
+  var newItem = ingestBlob(
+    ss,
+    folders,
+    config,
+    labs,
+    companies,
+    items,
+    hist.fingerprints,
+    blob,
+    fileName,
+    mimeType,
+    preferredCc
+  );
   items.push(newItem);
   writeCurrentItems(ss, items);
 
@@ -811,9 +1042,12 @@ function handleUploadAndAnalyze(ss, payload) {
   };
 }
 
-function handleProcessInbox(ss) {
+function handleProcessInbox(ss, payload) {
   var folders = ensureFolderStructure(ss);
   var config = getConfigMap(ss);
+  var companies = readCompanies(ss);
+  var defaultCc = getDefaultCompanyName(companies, config);
+  var preferredCc = payload && payload.defaultCentroCusto ? String(payload.defaultCentroCusto).trim() : '';
   var labs = readLabs(ss);
   var items = readCurrentItems(ss, true);
   var hist = readHistoryAndFingerprints(ss);
@@ -864,9 +1098,16 @@ function handleProcessInbox(ss) {
         apiKey,
         config.MODELO_GEMINI || defaultModel,
         companyConfig,
-        labs
+        labs,
+        companies
       );
-      var classification = classifyTrip(aiData, companyConfig, labs);
+      var classification = classifyTrip(aiData, companyConfig, labs, companies);
+      var centroCusto = classification.centroCusto || defaultCc;
+      if (preferredCc && centroCusto === defaultCc && preferredCc !== defaultCc) {
+        centroCusto = preferredCc;
+      }
+      var categoria = classification.categoria || 'Calibração';
+
       var servico = normalizeServiceName(aiData.plataforma || 'UBER ENVIOS');
       var valor = parseBrazilianCurrency(aiData.valor);
       var dataIso = aiData.data_iso || Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
@@ -890,10 +1131,11 @@ function handleProcessInbox(ss) {
         motivo = (motivo ? motivo + ' | ' : '') + 'Possível duplicata (' + dup.source + ')';
       }
 
-      var nextNum = items.length + 1;
+      var nextNum = countItemsForCostCenter(items, centroCusto, defaultCc) + 1;
       var finalName = buildRenamedFilename(nextNum, file.getName(), mime, config.PREFIXO_RECIBO || 'recibo ');
       file.setName(finalName);
-      file.moveTo(folders.lote);
+      var targetSubfolder = getCostCenterSubfolder(folders.lote, centroCusto);
+      file.moveTo(targetSubfolder);
 
       var createdItem = {
         id: Utilities.getUuid(),
@@ -915,6 +1157,8 @@ function handleProcessInbox(ss) {
         mimeType: mime,
         driveFileUrl: file.getUrl(),
         snapshotCbi: '',
+        centroCusto: centroCusto,
+        categoria: categoria,
       };
 
       items.push(createdItem);
@@ -929,11 +1173,14 @@ function handleProcessInbox(ss) {
 
   if (processed.length > 0) {
     items.sort(function (a, b) {
+      var cca = String(a.centroCusto || defaultCc);
+      var ccb = String(b.centroCusto || defaultCc);
+      if (cca !== ccb) return cca < ccb ? -1 : 1;
       var ka = (a.dataIso || '') + ' ' + (a.hora || '');
       var kb = (b.dataIso || '') + ' ' + (b.hora || '');
       return ka < kb ? -1 : ka > kb ? 1 : 0;
     });
-    executeTwoPassRename(folders.lote, items, config.PREFIXO_RECIBO || 'recibo ');
+    renumberAndMoveByCostCenter(folders.lote, items, defaultCc, config.PREFIXO_RECIBO || 'recibo ');
     writeCurrentItems(ss, items);
   }
 
@@ -950,11 +1197,22 @@ function handleUpdateItem(ss, payload) {
   if (!payload || !payload.item || !payload.item.id) {
     throw new Error('Item inválido para atualização.');
   }
+  var folders = ensureFolderStructure(ss);
+  var config = getConfigMap(ss);
+  var companies = readCompanies(ss);
+  var defaultCc = getDefaultCompanyName(companies, config);
   var items = readCurrentItems(ss, true);
   var updated = payload.item;
   var found = false;
+  var costCenterChanged = false;
+
   for (var i = 0; i < items.length; i++) {
     if (items[i].id === updated.id) {
+      var prevCc = String(items[i].centroCusto || defaultCc).trim();
+      var nextCc = updated.centroCusto !== undefined ? String(updated.centroCusto || defaultCc).trim() : prevCc;
+      if (nextCc !== prevCc) {
+        costCenterChanged = true;
+      }
       items[i].tipo = updated.tipo || items[i].tipo;
       items[i].dataIso = updated.dataIso !== undefined ? updated.dataIso : items[i].dataIso;
       items[i].hora = updated.hora !== undefined ? updated.hora : items[i].hora;
@@ -965,12 +1223,18 @@ function handleUpdateItem(ss, payload) {
       items[i].valor = updated.valor !== undefined ? parseBrazilianCurrency(updated.valor) : items[i].valor;
       items[i].status = updated.status !== undefined ? updated.status : items[i].status;
       items[i].motivoRevisao = updated.motivoRevisao !== undefined ? updated.motivoRevisao : items[i].motivoRevisao;
+      items[i].centroCusto = nextCc || defaultCc;
+      items[i].categoria = updated.categoria !== undefined ? String(updated.categoria || 'Calibração').trim() || 'Calibração' : items[i].categoria || 'Calibração';
       found = true;
       break;
     }
   }
   if (!found) {
     throw new Error('Recibo não encontrado na planilha.');
+  }
+
+  if (costCenterChanged) {
+    renumberAndMoveByCostCenter(folders.lote, items, defaultCc, config.PREFIXO_RECIBO || 'recibo ');
   }
   writeCurrentItems(ss, items);
   return { ok: true, items: items };
@@ -982,6 +1246,8 @@ function handleDeleteItem(ss, payload) {
   }
   var folders = ensureFolderStructure(ss);
   var config = getConfigMap(ss);
+  var companies = readCompanies(ss);
+  var defaultCc = getDefaultCompanyName(companies, config);
   var items = readCurrentItems(ss, true);
   var nextItems = [];
   var deletedFileId = null;
@@ -1002,7 +1268,7 @@ function handleDeleteItem(ss, payload) {
     }
   }
 
-  executeTwoPassRename(folders.lote, nextItems, config.PREFIXO_RECIBO || 'recibo ');
+  renumberAndMoveByCostCenter(folders.lote, nextItems, defaultCc, config.PREFIXO_RECIBO || 'recibo ');
   writeCurrentItems(ss, nextItems);
   return { ok: true, items: nextItems };
 }
@@ -1010,10 +1276,16 @@ function handleDeleteItem(ss, payload) {
 function handleReorderItems(ss, payload) {
   var folders = ensureFolderStructure(ss);
   var config = getConfigMap(ss);
+  var companies = readCompanies(ss);
+  var defaultCc = getDefaultCompanyName(companies, config);
   var items = readCurrentItems(ss, true);
+  var targetCc = payload && payload.centroCusto ? String(payload.centroCusto).trim() : '';
 
   if (payload && payload.sortByDate) {
     items.sort(function (a, b) {
+      var cca = String(a.centroCusto || defaultCc);
+      var ccb = String(b.centroCusto || defaultCc);
+      if (cca !== ccb) return cca < ccb ? -1 : 1;
       var ka = (a.dataIso || '') + ' ' + (a.hora || '');
       var kb = (b.dataIso || '') + ' ' + (b.hora || '');
       return ka < kb ? -1 : ka > kb ? 1 : 0;
@@ -1037,7 +1309,12 @@ function handleReorderItems(ss, payload) {
     items = reordered;
   }
 
-  executeTwoPassRename(folders.lote, items, config.PREFIXO_RECIBO || 'recibo ');
+  if (targetCc) {
+    // Ensure targetCc items are renumbered cleanly inside their folder while preserving others
+    renumberAndMoveByCostCenter(folders.lote, items, defaultCc, config.PREFIXO_RECIBO || 'recibo ');
+  } else {
+    renumberAndMoveByCostCenter(folders.lote, items, defaultCc, config.PREFIXO_RECIBO || 'recibo ');
+  }
   writeCurrentItems(ss, items);
   return { ok: true, items: items };
 }
@@ -1058,24 +1335,53 @@ function handleGetReceiptFile(payload) {
 
 function handleCloseBatch(ss, payload) {
   var folders = ensureFolderStructure(ss);
-  var items = readCurrentItems(ss, true);
-  if (items.length === 0) {
-    throw new Error('Não há recibos no lote atual para fechar.');
+  var config = getConfigMap(ss);
+  var companies = readCompanies(ss);
+  var defaultCc = getDefaultCompanyName(companies, config);
+  var allItems = readCurrentItems(ss, true);
+  var targetCc = payload && payload.centroCusto ? String(payload.centroCusto).trim() : '';
+
+  var itemsToClose = [];
+  var remainingItems = [];
+  for (var idx = 0; idx < allItems.length; idx++) {
+    var itemCc = String(allItems[idx].centroCusto || defaultCc).trim() || defaultCc;
+    if (!targetCc || itemCc === targetCc) {
+      itemsToClose.push(allItems[idx]);
+    } else {
+      remainingItems.push(allItems[idx]);
+    }
   }
 
-  for (var chk = 0; chk < items.length; chk++) {
-    if (items[chk].status === 'DUPLICADO?') {
+  if (itemsToClose.length === 0) {
+    throw new Error(
+      targetCc
+        ? 'Não há recibos no lote atual de ' + targetCc + ' para fechar.'
+        : 'Não há recibos no lote atual para fechar.'
+    );
+  }
+
+  for (var chk = 0; chk < itemsToClose.length; chk++) {
+    if (itemsToClose[chk].status === 'DUPLICADO?') {
       throw new Error('Existem itens marcados como DUPLICADO?. Resolva ou remova antes de fechar o lote.');
     }
   }
 
+  var batchCostCenter = targetCc || String(itemsToClose[0].centroCusto || defaultCc);
   var total = 0;
-  for (var i = 0; i < items.length; i++) {
-    total += parseBrazilianCurrency(items[i].valor);
+  for (var i = 0; i < itemsToClose.length; i++) {
+    total += parseBrazilianCurrency(itemsToClose[i].valor);
   }
   var totalStr = 'R$ ' + total.toFixed(2).replace('.', ',');
   var todayStr = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
-  var folderName = todayStr + ' - ' + totalStr + ' (' + items.length + ' recibos)';
+  var folderName =
+    todayStr +
+    ' - ' +
+    sanitizeFolderSegment(batchCostCenter) +
+    ' - ' +
+    totalStr +
+    ' (' +
+    itemsToClose.length +
+    ' recibos)';
   var archiveFolder = folders.historico.createFolder(folderName);
 
   // Save PNG table if sent from frontend
@@ -1089,52 +1395,67 @@ function handleCloseBatch(ss, payload) {
     }
   }
 
-  // Export native PDF of Reembolso Atual A1:E{totalRow}
-  try {
-    var atualSheet = ss.getSheetByName(SHEET_NAMES.ATUAL);
-    var totalRow = items.length + 2;
-    var exportUrl =
-      'https://docs.google.com/spreadsheets/d/' +
-      ss.getId() +
-      '/export?format=pdf&gid=' +
-      atualSheet.getSheetId() +
-      '&range=A1:E' +
-      totalRow +
-      '&portrait=true&fitw=true&gridlines=false&printtitle=false&sheetnames=false&fzr=false';
+  // Export native PDF only when closing the entire sheet (single-company batch)
+  if (remainingItems.length === 0) {
+    try {
+      var atualSheet = ss.getSheetByName(SHEET_NAMES.ATUAL);
+      var totalRow = itemsToClose.length + 2;
+      var exportUrl =
+        'https://docs.google.com/spreadsheets/d/' +
+        ss.getId() +
+        '/export?format=pdf&gid=' +
+        atualSheet.getSheetId() +
+        '&range=A1:E' +
+        totalRow +
+        '&portrait=true&fitw=true&gridlines=false&printtitle=false&sheetnames=false&fzr=false';
 
-    var pdfResp = UrlFetchApp.fetch(exportUrl, {
-      headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
-      muteHttpExceptions: true,
-    });
-    if (pdfResp.getResponseCode() === 200) {
-      var pdfBlob = pdfResp.getBlob().setName('Tabela_Reembolso.pdf');
-      archiveFolder.createFile(pdfBlob);
+      var pdfResp = UrlFetchApp.fetch(exportUrl, {
+        headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
+        muteHttpExceptions: true,
+      });
+      if (pdfResp.getResponseCode() === 200) {
+        var pdfBlob = pdfResp.getBlob().setName('Tabela_Reembolso.pdf');
+        archiveFolder.createFile(pdfBlob);
+      }
+    } catch (pdfErr) {
+      // non-fatal if export quota exceeded
     }
-  } catch (pdfErr) {
-    // non-fatal if export quota exceeded
   }
 
-  // Move receipt files to archive subfolder
+  // Move receipt files of this batch to archive subfolder
   var itemArchiveUrls = {};
-  for (var j = 0; j < items.length; j++) {
-    var fid = items[j].driveFileId;
+  for (var j = 0; j < itemsToClose.length; j++) {
+    var fid = itemsToClose[j].driveFileId;
     if (fid) {
       try {
         var f = DriveApp.getFileById(fid);
         f.moveTo(archiveFolder);
         itemArchiveUrls[fid] = f.getUrl();
       } catch (moveErr) {
-        itemArchiveUrls[fid] = items[j].driveFileUrl || '';
+        itemArchiveUrls[fid] = itemsToClose[j].driveFileUrl || '';
       }
     }
   }
 
-  // Move any leftover files in 02 - Lote Atual
-  var leftovers = folders.lote.getFiles();
-  while (leftovers.hasNext()) {
-    var lf = leftovers.next();
-    if (!lf.isTrashed()) {
-      lf.moveTo(archiveFolder);
+  // Move any leftover files inside this cost center's subfolder (or root lote folder if closing all)
+  if (targetCc) {
+    try {
+      var ccSub = getCostCenterSubfolder(folders.lote, targetCc);
+      var ccLeftovers = ccSub.getFiles();
+      while (ccLeftovers.hasNext()) {
+        var clf = ccLeftovers.next();
+        if (!clf.isTrashed()) clf.moveTo(archiveFolder);
+      }
+    } catch (subErr) {
+      // ignore
+    }
+  } else {
+    var leftovers = folders.lote.getFiles();
+    while (leftovers.hasNext()) {
+      var lf = leftovers.next();
+      if (!lf.isTrashed()) {
+        lf.moveTo(archiveFolder);
+      }
     }
   }
 
@@ -1145,14 +1466,14 @@ function handleCloseBatch(ss, payload) {
   var archiveUrl = archiveFolder.getUrl();
 
   var histRows = [];
-  for (var k = 0; k < items.length; k++) {
-    var it = items[k];
+  for (var k = 0; k < itemsToClose.length; k++) {
+    var it = itemsToClose[k];
     var fp = buildDuplicateFingerprint(it.dataIso, it.hora, it.valor, it.servico);
     histRows.push([
       batchId,
       closedAt,
       total,
-      items.length,
+      itemsToClose.length,
       archiveUrl,
       it.reciboNum,
       buildCbiCellText(it),
@@ -1163,19 +1484,23 @@ function handleCloseBatch(ss, payload) {
       it.hora,
       fp,
       itemArchiveUrls[it.driveFileId] || it.driveFileUrl || '',
+      batchCostCenter,
     ]);
   }
   var startHistRow = Math.max(2, histSheet.getLastRow() + 1);
-  histSheet.getRange(startHistRow, 1, histRows.length, 14).setValues(histRows);
+  histSheet.getRange(startHistRow, 1, histRows.length, 15).setValues(histRows);
 
-  // Clear Reembolso Atual
-  writeCurrentItems(ss, []);
+  // Keep remaining items from other cost centers open
+  if (remainingItems.length > 0) {
+    renumberAndMoveByCostCenter(folders.lote, remainingItems, defaultCc, config.PREFIXO_RECIBO || 'recibo ');
+  }
+  writeCurrentItems(ss, remainingItems);
 
   var hist = readHistoryAndFingerprints(ss);
   return {
     ok: true,
     batchFolderUrl: archiveUrl,
-    items: [],
+    items: remainingItems,
     history: hist.batches,
   };
 }
@@ -1186,6 +1511,18 @@ function handleSaveLabs(ss, payload) {
   }
   writeLabs(ss, payload.labs);
   return { ok: true, labs: readLabs(ss) };
+}
+
+function handleSaveCompanies(ss, payload) {
+  if (!payload || !Array.isArray(payload.companies) || payload.companies.length === 0) {
+    throw new Error('Lista de empresas inválida.');
+  }
+  writeCompanies(ss, payload.companies);
+  return {
+    ok: true,
+    companies: readCompanies(ss),
+    config: getConfigMap(ss),
+  };
 }
 
 function handleSaveConfig(ss, payload) {
@@ -1211,7 +1548,7 @@ function handleSaveConfig(ss, payload) {
 
 function processarEntradaManual() {
   var ss = getSpreadsheet();
-  var res = handleProcessInbox(ss);
+  var res = handleProcessInbox(ss, {});
   var msg =
     'Processamento concluído!\n\nProcessados: ' +
     res.processed.length +
@@ -1251,6 +1588,21 @@ function testarGeminiManual() {
   }
 }
 
+function importarEmpresasDoDriveManual() {
+  var ss = getSpreadsheet();
+  var seeded = tryLoadCompaniesJsonFromDrive(ss);
+  if (!seeded || seeded.length === 0) {
+    SpreadsheetApp.getUi().alert(
+      'Arquivo "empresas_filiais.json" não encontrado na pasta Configuracao Apps Script do Drive.'
+    );
+    return;
+  }
+  writeCompanies(ss, seeded);
+  SpreadsheetApp.getUi().alert(
+    seeded.length + ' empresa(s) / filiais importadas com sucesso para a aba "Empresas"!'
+  );
+}
+
 function jsonOutput(obj) {
   return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
 }
@@ -1259,7 +1611,7 @@ function doGet() {
   return jsonOutput({
     ok: true,
     service: 'reembolso-calibracao-api',
-    version: '1.0.0',
+    version: '1.1.0',
   });
 }
 
@@ -1318,7 +1670,7 @@ function doPost(e) {
         return jsonOutput(handleUploadAndAnalyze(ss, payload));
       }
       if (action === 'processInbox') {
-        return jsonOutput(handleProcessInbox(ss));
+        return jsonOutput(handleProcessInbox(ss, payload));
       }
       if (action === 'updateItem') {
         return jsonOutput(handleUpdateItem(ss, payload));
@@ -1334,6 +1686,9 @@ function doPost(e) {
       }
       if (action === 'saveLabs') {
         return jsonOutput(handleSaveLabs(ss, payload));
+      }
+      if (action === 'saveCompanies') {
+        return jsonOutput(handleSaveCompanies(ss, payload));
       }
       if (action === 'saveConfig') {
         return jsonOutput(handleSaveConfig(ss, payload));

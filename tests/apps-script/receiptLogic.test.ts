@@ -165,4 +165,45 @@ describe('02_ReceiptLogic', () => {
     expect(logic.resolveSupportedMimeType('foto.PNG', 'image/png')).toBe('image/png');
     expect(logic.resolveSupportedMimeType('notas.txt', 'text/plain')).toBe('');
   });
+
+  it('formats composite cell text with custom category (Peças, Filial) and parses category on manual edits', () => {
+    expect(
+      logic.buildCbiCellText({
+        tipo: 'ENVIO',
+        categoria: 'Peças',
+        dataIso: '2026-03-10',
+        obsExtra: '',
+        equipamentos: 'Sensor de pressão',
+      })
+    ).toBe('ENVIO  Peças 10/03\nSensor de pressão');
+
+    const reconciled = logic.reconcileManualSheetEdits(
+      {
+        id: 'item-2',
+        reciboNum: '01',
+        tipo: 'ENVIO',
+        categoria: 'Calibração',
+        dataIso: '2026-03-10',
+        hora: '09:00',
+        equipamentos: '',
+        obsExtra: '',
+        empresa: 'FILIAL OESTE',
+        servico: 'UBER ENVIOS',
+        valor: 35.0,
+        snapshotCbi: 'ENVIO  Calibração 10/03',
+      },
+      {
+        cbiText: 'RETIRADA  Peças 11/03 (urgente)\n2x Mangueira',
+        empresa: 'FILIAL OESTE',
+        servico: 'UBER ENVIOS',
+        valor: 35.0,
+      }
+    );
+    expect(reconciled.changed).toBe(true);
+    expect(reconciled.item.tipo).toBe('RETIRADA');
+    expect(reconciled.item.categoria).toBe('Peças');
+    expect(reconciled.item.dataIso).toBe('2026-03-11');
+    expect(reconciled.item.obsExtra).toBe('(urgente)');
+    expect(reconciled.item.equipamentos).toBe('2x Mangueira');
+  });
 });

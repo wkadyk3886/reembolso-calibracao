@@ -1,9 +1,30 @@
 import { DEFAULT_GEMINI_MODEL, padReceiptNum } from './formatters';
-import type { AppRemoteState, Laboratory, ReceiptItem } from './types';
+import type { AppRemoteState, CompanyProfile, Laboratory, ReceiptItem } from './types';
 
-const DEMO_STORAGE_KEY = 'reembolso_calibracao_demo_v1';
+const DEMO_STORAGE_KEY = 'reembolso_calibracao_demo_v2';
 
 export function createInitialDemoState(): AppRemoteState {
+  const companies: CompanyProfile[] = [
+    {
+      id: 'DEMO-EMP-1',
+      nome: 'MINHA EMPRESA',
+      apelidos: 'SEDE, MATRIZ',
+      endereco: 'Avenida Modelo, 1000 - Distrito Industrial - CEP 00000-000',
+      termos: 'modelo, 1000, minha empresa',
+      padrao: true,
+      observacoes: 'Empresa principal (demonstração)',
+    },
+    {
+      id: 'DEMO-EMP-2',
+      nome: 'FILIAL MODELO',
+      apelidos: 'FILIAL B',
+      endereco: 'Rua Filial Exemplo, 350 - Bairro Sul - CEP 01000-050',
+      termos: 'filial exemplo, 350, filial modelo',
+      padrao: false,
+      observacoes: 'Centro de custo separado (demonstração)',
+    },
+  ];
+
   const items: ReceiptItem[] = [
     {
       id: 'demo-1',
@@ -24,6 +45,8 @@ export function createInitialDemoState(): AppRemoteState {
       nomeArquivo: 'recibo 01.pdf',
       mimeType: 'application/pdf',
       driveFileUrl: '',
+      centroCusto: 'MINHA EMPRESA',
+      categoria: 'Calibração',
     },
     {
       id: 'demo-2',
@@ -44,26 +67,30 @@ export function createInitialDemoState(): AppRemoteState {
       nomeArquivo: 'recibo 02.png',
       mimeType: 'image/png',
       driveFileUrl: '',
+      centroCusto: 'MINHA EMPRESA',
+      categoria: 'Calibração',
     },
     {
       id: 'demo-3',
-      reciboNum: '03',
-      tipo: 'RETIRADA',
+      reciboNum: '01',
+      tipo: 'ENVIO',
       dataIso: '2026-03-09',
       hora: '16:05',
-      equipamentos: '',
+      equipamentos: 'Peça de reposição',
       obsExtra: '',
-      empresa: 'LAB EXEMPLO A',
+      empresa: 'FILIAL MODELO',
       servico: '99 MOTO',
       valor: 25.59,
-      status: 'REVISAR',
-      motivoRevisao: 'Observação do recibo sem descrição do equipamento — preencha se necessário.',
-      origem: 'Rua Exemplo Norte, 200',
-      destino: 'Avenida Modelo, 1000',
+      status: 'OK',
+      motivoRevisao: '',
+      origem: 'Avenida Modelo, 1000',
+      destino: 'Rua Filial Exemplo, 350',
       driveFileId: 'demo-file-3',
-      nomeArquivo: 'recibo 03.jpg',
+      nomeArquivo: 'recibo 01.jpg',
       mimeType: 'image/jpeg',
       driveFileUrl: '',
+      centroCusto: 'FILIAL MODELO',
+      categoria: 'Peças',
     },
   ];
 
@@ -99,6 +126,7 @@ export function createInitialDemoState(): AppRemoteState {
   return {
     items,
     labs,
+    companies,
     history: [
       {
         id: 'LOTE-DEMO-01',
@@ -106,6 +134,7 @@ export function createInitialDemoState(): AppRemoteState {
         total: 41.8,
         qtdRecibos: 2,
         pastaDriveUrl: '',
+        centroCusto: 'MINHA EMPRESA',
         itens: [
           {
             reciboNum: '01',
@@ -155,18 +184,31 @@ export function loadDemoState(): AppRemoteState {
   try {
     const raw = localStorage.getItem(DEMO_STORAGE_KEY);
     if (!raw) return createInitialDemoState();
-    return JSON.parse(raw) as AppRemoteState;
+    const parsed = JSON.parse(raw) as AppRemoteState;
+    if (!Array.isArray(parsed.companies) || parsed.companies.length === 0) {
+      return createInitialDemoState();
+    }
+    return parsed;
   } catch {
     return createInitialDemoState();
   }
 }
 
 export function saveDemoState(state: AppRemoteState): AppRemoteState {
-  const renumbered = state.items.map((it, idx) => ({
-    ...it,
-    reciboNum: padReceiptNum(idx + 1),
-    nomeArquivo: `recibo ${padReceiptNum(idx + 1)}.${it.nomeArquivo.split('.').pop() || 'pdf'}`,
-  }));
+  const counters: Record<string, number> = {};
+  const defaultCc = state.config.EMPRESA_NOME || 'MINHA EMPRESA';
+  const renumbered = state.items.map((it) => {
+    const cc = it.centroCusto?.trim() || defaultCc;
+    counters[cc] = (counters[cc] || 0) + 1;
+    const num = padReceiptNum(counters[cc]);
+    return {
+      ...it,
+      centroCusto: cc,
+      categoria: it.categoria?.trim() || 'Calibração',
+      reciboNum: num,
+      nomeArquivo: `recibo ${num}.${it.nomeArquivo.split('.').pop() || 'pdf'}`,
+    };
+  });
   const next = { ...state, items: renumbered };
   try {
     localStorage.setItem(DEMO_STORAGE_KEY, JSON.stringify(next));

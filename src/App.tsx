@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AppShell, type NavTab } from './components/AppShell';
 import { CurrentBatchView } from './components/CurrentBatchView';
 import { LabsView } from './components/LabsView';
@@ -10,6 +10,7 @@ import {
   fetchRemoteState,
   processDriveInbox,
   reorderRemoteItems,
+  saveRemoteCompanies,
   saveRemoteConfig,
   saveRemoteLabs,
   updateRemoteItem,
@@ -17,14 +18,24 @@ import {
 } from './domain/apiClient';
 import {
   decodeConnectHash,
+  filterItemsByCostCenter,
   formatBRL,
+  getCostCenterSummaries,
   getMigratedGeminiModel,
   padReceiptNum,
+  resolveItemCostCenter,
   summarizeInboxResult,
 } from './domain/formatters';
 import { prepareFileForUpload } from './domain/imageCompressor';
 import { loadDemoState, resetDemoState, saveDemoState } from './domain/localDemoStore';
-import type { ApiCredentials, AppConfigMap, AppRemoteState, Laboratory, ReceiptItem } from './domain/types';
+import type {
+  ApiCredentials,
+  AppConfigMap,
+  AppRemoteState,
+  CompanyProfile,
+  Laboratory,
+  ReceiptItem,
+} from './domain/types';
 
 const CREDS_STORAGE_KEY = 'reembolso_calibracao_creds_v1';
 
@@ -81,6 +92,7 @@ export const App: React.FC = () => {
   });
 
   const [state, setState] = useState<AppRemoteState>(() => loadDemoState());
+  const [selectedCostCenter, setSelectedCostCenter] = useState<string>('');
   const [isSyncing, setIsSyncing] = useState(false);
   const [isBusy, setIsBusy] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<{
@@ -93,6 +105,33 @@ export const App: React.FC = () => {
 
   const debounceTimersRef = useRef<Record<string, number>>({});
   const isDemo = !creds;
+
+  const defaultCostCenter = useMemo(() => {
+    const def = state.companies.find((c) => c.padrao);
+    return (def?.nome || state.companies[0]?.nome || state.config.EMPRESA_NOME || 'EMPRESA').trim();
+  }, [state.companies, state.config.EMPRESA_NOME]);
+
+  const costCenterSummaries = useMemo(
+    () =>
+      getCostCenterSummaries(
+        state.items,
+        state.companies.map((c) => c.nome),
+        defaultCostCenter
+      ),
+    [state.items, state.companies, defaultCostCenter]
+  );
+
+  const activeCostCenter = useMemo(() => {
+    if (selectedCostCenter && costCenterSummaries.some((s) => s.name === selectedCostCenter)) {
+      return selectedCostCenter;
+    }
+    return defaultCostCenter;
+  }, [selectedCostCenter, costCenterSummaries, defaultCostCenter]);
+
+  const activeBatchItems = useMemo(
+    () => filterItemsByCostCenter(state.items, activeCostCenter, defaultCostCenter),
+    [state.items, activeCostCenter, defaultCostCenter]
+  );
 
   const notify = useCallback((msg: string, isError = false) => {
     setToast({ msg, isError });
@@ -138,6 +177,7 @@ export const App: React.FC = () => {
       saveStoredCreds(newCreds);
       setCreds(newCreds);
       setState(healedRemote);
+      setSelectedCostCenter('');
       setActiveTab('lote');
       notify('Conectado com sucesso à planilha "' + healedRemote.spreadsheetName + '"!');
     } catch (err) {
@@ -152,11 +192,13 @@ export const App: React.FC = () => {
     saveStoredCreds(null);
     setCreds(null);
     setState(loadDemoState());
+    setSelectedCostCenter('');
     notify('Alternado para Modo Demonstração local.');
   };
 
   const handleResetDemo = () => {
     setState(resetDemoState());
+    setSelectedCostCenter('');
     notify('Dados de demonstração restaurados.');
   };
 
@@ -166,8 +208,9 @@ export const App: React.FC = () => {
 
     if (isDemo || !creds) {
       const nextItems = [...state.items];
+      const activeCompany = state.companies.find((c) => c.nome === activeCostCenter);
       files.forEach((f, i) => {
-        const num = padReceiptNum(nextItems.length + 1);
+        const num = padReceiptNum(activeBatchItems.length + i + 1);
         const ext = f.name.split('.').pop()?.toLowerCase() || 'pdf';
         nextItems.push({
           id: `demo-${Date.now()}-${i}`,
@@ -178,11 +221,13 @@ export const App: React.FC = () => {
           equipamentos: '',
           obsExtra: '',
           empresa: state.labs[0]?.nomePlanilha || 'LAB EXEMPLO A',
+          centroCusto: activeCostCenter,
+          categoria: 'Calibração',
           servico: 'UBER ENVIOS',
           valor: 0,
           status: 'REVISAR',
           motivoRevisao: 'Modo Demo: conecte seu Drive/Gemini nas Configurações para leitura automática por IA.',
-          origem: state.config.EMPRESA_ENDERECO,
+          origem: activeCompany?.endereco || state.config.EMPRESA_ENDERECO,
           destino: state.labs[0]?.endereco || '',
           driveFileId: `demo-file-${Date.now()}-${i}`,
           nomeArquivo: `recibo ${num}.${ext}`,
@@ -191,7 +236,7 @@ export const App: React.FC = () => {
         });
       });
       setState(saveDemoState({ ...state, items: nextItems }));
-      notify(`${files.length} arquivo(s) adicionados no modo demonstração.`);
+      notify(`${files.length} arquivo(s) adicionados no lote ${activeCostCenter} (modo demo).`);
       return;
     }
 
@@ -208,6 +253,7 @@ export const App: React.FC = () => {
           fileName: prepared.fileName,
           mimeType: prepared.mimeType,
           base64Data: prepared.base64Data,
+          defaultCentroCusto: activeCostCenter,
         });
         latestItems = res.items;
         setState((prev) => ({ ...prev, items: latestItems }));
@@ -233,7 +279,7 @@ export const App: React.FC = () => {
       const allErrors: Array<{ fileName: string; reason: string }> = [];
 
       while (remaining > 0) {
-        const res = await processDriveInbox(creds);
+        const res = await processDriveInbox(creds, activeCostCenter);
         totalProcessed += res.processed.length;
         if (res.errors && res.errors.length > 0) {
           allErrors.push(...res.errors);
@@ -261,6 +307,13 @@ export const App: React.FC = () => {
   };
 
   const handleUpdateItem = (updated: ReceiptItem) => {
+    const prevItem = state.items.find((it) => it.id === updated.id);
+    const prevCostCenter = prevItem
+      ? resolveItemCostCenter(prevItem, defaultCostCenter)
+      : defaultCostCenter;
+    const nextCostCenter = resolveItemCostCenter(updated, defaultCostCenter);
+    const movedCostCenter = prevCostCenter !== nextCostCenter;
+
     setState((prev) => {
       const nextState = {
         ...prev,
@@ -272,17 +325,42 @@ export const App: React.FC = () => {
       return nextState;
     });
 
-    if (!isDemo && creds) {
+    if (isDemo) {
+      if (movedCostCenter) {
+        notify(`Recibo movido para o lote ${nextCostCenter}!`);
+      }
+      return;
+    }
+
+    if (creds) {
       if (debounceTimersRef.current[updated.id]) {
         window.clearTimeout(debounceTimersRef.current[updated.id]);
       }
-      debounceTimersRef.current[updated.id] = window.setTimeout(async () => {
-        try {
-          await updateRemoteItem(creds, updated);
-        } catch (err) {
-          notify(err instanceof Error ? err.message : 'Erro ao salvar alteração na planilha.', true);
-        }
-      }, 550);
+      if (movedCostCenter) {
+        setIsBusy(true);
+        updateRemoteItem(creds, updated)
+          .then((syncedItems) => {
+            setState((prev) => ({ ...prev, items: syncedItems }));
+            notify(`Recibo movido para o lote ${nextCostCenter} e renumerado no Drive!`);
+          })
+          .catch((err) => {
+            notify(err instanceof Error ? err.message : 'Erro ao mover recibo de lote.', true);
+          })
+          .finally(() => {
+            setIsBusy(false);
+          });
+      } else {
+        debounceTimersRef.current[updated.id] = window.setTimeout(async () => {
+          try {
+            await updateRemoteItem(creds, updated);
+          } catch (err) {
+            notify(
+              err instanceof Error ? err.message : 'Erro ao salvar alteração na planilha.',
+              true
+            );
+          }
+        }, 550);
+      }
     }
   };
 
@@ -308,25 +386,34 @@ export const App: React.FC = () => {
 
   const handleMoveItem = async (index: number, direction: -1 | 1) => {
     const target = index + direction;
-    if (target < 0 || target >= state.items.length) return;
-    const reordered = [...state.items];
-    const [moved] = reordered.splice(index, 1);
-    reordered.splice(target, 0, moved);
+    if (target < 0 || target >= activeBatchItems.length) return;
+    const reorderedActive = [...activeBatchItems];
+    const [moved] = reorderedActive.splice(index, 1);
+    reorderedActive.splice(target, 0, moved);
+
+    const otherItems = state.items.filter(
+      (it) => resolveItemCostCenter(it, defaultCostCenter) !== activeCostCenter
+    );
+    const renumberedActive = reorderedActive.map((it, i) => ({
+      ...it,
+      reciboNum: padReceiptNum(i + 1),
+    }));
+    const combined = [...otherItems, ...renumberedActive];
 
     if (isDemo || !creds) {
-      setState(saveDemoState({ ...state, items: reordered }));
+      setState(saveDemoState({ ...state, items: combined }));
       return;
     }
 
-    setState((prev) => ({
-      ...prev,
-      items: reordered.map((it, i) => ({ ...it, reciboNum: padReceiptNum(i + 1) })),
-    }));
+    setState((prev) => ({ ...prev, items: combined }));
     setIsBusy(true);
     try {
-      const synced = await reorderRemoteItems(creds, { orderedIds: reordered.map((it) => it.id) });
+      const synced = await reorderRemoteItems(creds, {
+        orderedIds: reorderedActive.map((it) => it.id),
+        centroCusto: activeCostCenter,
+      });
       setState((prev) => ({ ...prev, items: synced }));
-      notify('Ordem e nomes dos arquivos sincronizados no Drive!');
+      notify(`Ordem do lote ${activeCostCenter} sincronizada no Drive!`);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Erro ao reordenar arquivos.', true);
       await syncFromRemote(creds, true);
@@ -336,23 +423,29 @@ export const App: React.FC = () => {
   };
 
   const handleSortChronological = async () => {
-    const sorted = [...state.items].sort((a, b) => {
+    const sortedActive = [...activeBatchItems].sort((a, b) => {
       const ka = `${a.dataIso} ${a.hora}`;
       const kb = `${b.dataIso} ${b.hora}`;
       return ka.localeCompare(kb);
     });
+    const otherItems = state.items.filter(
+      (it) => resolveItemCostCenter(it, defaultCostCenter) !== activeCostCenter
+    );
 
     if (isDemo || !creds) {
-      setState(saveDemoState({ ...state, items: sorted }));
-      notify('Recibos ordenados por data.');
+      setState(saveDemoState({ ...state, items: [...otherItems, ...sortedActive] }));
+      notify(`Recibos de ${activeCostCenter} ordenados por data.`);
       return;
     }
 
     setIsBusy(true);
     try {
-      const synced = await reorderRemoteItems(creds, { sortByDate: true });
+      const synced = await reorderRemoteItems(creds, {
+        sortByDate: true,
+        centroCusto: activeCostCenter,
+      });
       setState((prev) => ({ ...prev, items: synced }));
-      notify('Recibos ordenados cronologicamente e renomeados no Drive!');
+      notify(`Recibos de ${activeCostCenter} ordenados cronologicamente e renomeados no Drive!`);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Erro ao ordenar recibos.', true);
     } finally {
@@ -361,7 +454,7 @@ export const App: React.FC = () => {
   };
 
   const handleAddManualItem = () => {
-    const num = padReceiptNum(state.items.length + 1);
+    const num = padReceiptNum(activeBatchItems.length + 1);
     const manual: ReceiptItem = {
       id: `manual-${Date.now()}`,
       reciboNum: num,
@@ -371,6 +464,8 @@ export const App: React.FC = () => {
       equipamentos: '',
       obsExtra: '',
       empresa: state.labs[0]?.nomePlanilha || 'VERIFICAR',
+      centroCusto: activeCostCenter,
+      categoria: 'Calibração',
       servico: 'UBER ENVIOS',
       valor: 0,
       status: 'REVISAR',
@@ -385,7 +480,7 @@ export const App: React.FC = () => {
 
     if (isDemo || !creds) {
       setState(saveDemoState({ ...state, items: [...state.items, manual] }));
-      notify('Item manual adicionado.');
+      notify(`Item manual adicionado ao lote ${activeCostCenter}.`);
       return;
     }
 
@@ -394,17 +489,19 @@ export const App: React.FC = () => {
 
   const handleCloseBatch = async (tablePngBase64?: string) => {
     if (isDemo || !creds) {
-      const total = state.items.reduce((s, it) => s + it.valor, 0);
+      const total = activeBatchItems.reduce((s, it) => s + it.valor, 0);
       const batch = {
         id: `LOTE-DEMO-${Date.now()}`,
         dataFechamento: new Date().toISOString().slice(0, 16).replace('T', ' '),
+        centroCusto: activeCostCenter,
         total,
-        qtdRecibos: state.items.length,
+        qtdRecibos: activeBatchItems.length,
         pastaDriveUrl: '',
-        itens: state.items.map((it) => ({
+        itens: activeBatchItems.map((it) => ({
           reciboNum: it.reciboNum,
-          descricao: `${it.tipo} Calibração ${it.dataIso} — ${it.equipamentos || ''}`,
+          descricao: `${it.tipo} ${it.categoria || 'Calibração'} ${it.dataIso} — ${it.equipamentos || ''}`,
           empresa: it.empresa,
+          centroCusto: activeCostCenter,
           servico: it.servico,
           valor: it.valor,
           dataIso: it.dataIso,
@@ -412,30 +509,71 @@ export const App: React.FC = () => {
           linkRecibo: '',
         })),
       };
+      const remainingItems = state.items.filter(
+        (it) => resolveItemCostCenter(it, defaultCostCenter) !== activeCostCenter
+      );
       setState(
         saveDemoState({
           ...state,
-          items: [],
+          items: remainingItems,
           history: [batch, ...state.history],
         })
       );
       setActiveTab('lote');
-      notify(`Lote demonstrativo fechado (${formatBRL(total)})!`);
+      notify(`Lote ${activeCostCenter} fechado no modo demo (${formatBRL(total)})!`);
       return;
     }
 
     setIsBusy(true);
     try {
-      const res = await closeRemoteBatch(creds, tablePngBase64);
+      const res = await closeRemoteBatch(creds, tablePngBase64, activeCostCenter);
       setState((prev) => ({
         ...prev,
         items: res.items,
         history: res.history,
       }));
       setActiveTab('lote');
-      notify('Lote arquivado no Google Drive e registrado no Histórico!');
+      notify(`Lote ${activeCostCenter} arquivado no Google Drive e registrado no Histórico!`);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Erro ao fechar lote.', true);
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleSaveCompanies = async (nextCompanies: CompanyProfile[]) => {
+    const def = nextCompanies.find((c) => c.padrao) || nextCompanies[0];
+    const nextCfgPatch: Partial<AppConfigMap> = def
+      ? {
+          EMPRESA_NOME: def.nome,
+          EMPRESA_ENDERECO: def.endereco,
+          EMPRESA_TERMOS: def.termos,
+        }
+      : {};
+
+    if (isDemo || !creds) {
+      setState(
+        saveDemoState({
+          ...state,
+          companies: nextCompanies,
+          config: { ...state.config, ...nextCfgPatch },
+        })
+      );
+      notify('Empresas e filiais salvas no modo demonstração.');
+      return;
+    }
+
+    setIsBusy(true);
+    try {
+      const synced = await saveRemoteCompanies(creds, nextCompanies);
+      setState((prev) => ({
+        ...prev,
+        companies: synced.companies,
+        config: synced.config,
+      }));
+      notify('Empresas e centros de custo salvos na Planilha!');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Erro ao salvar empresas.', true);
     } finally {
       setIsBusy(false);
     }
@@ -468,7 +606,7 @@ export const App: React.FC = () => {
           config: { ...state.config, ...nextCfg },
         })
       );
-      notify('Dados da empresa salvos no modo demonstração.');
+      notify('Dados salvos no modo demonstração.');
       return;
     }
 
@@ -488,7 +626,7 @@ export const App: React.FC = () => {
     <AppShell
       activeTab={activeTab}
       onSelectTab={setActiveTab}
-      companyName={state.config.EMPRESA_NOME}
+      companyName={activeCostCenter}
       itemCount={state.items.length}
       isDemo={isDemo}
       isSyncing={isSyncing}
@@ -498,8 +636,12 @@ export const App: React.FC = () => {
     >
       {activeTab === 'lote' && (
         <CurrentBatchView
-          items={state.items}
+          items={activeBatchItems}
           labs={state.labs}
+          companies={state.companies}
+          costCenterSummaries={costCenterSummaries}
+          selectedCostCenter={activeCostCenter}
+          onSelectCostCenter={setSelectedCostCenter}
           inboxPendingCount={state.inboxPendingCount}
           inboxFolderUrl={state.folders.entradaUrl}
           inboxErrors={inboxErrors}
@@ -520,8 +662,11 @@ export const App: React.FC = () => {
 
       {activeTab === 'whatsapp' && (
         <WhatsAppView
-          items={state.items}
-          companyName={state.config.EMPRESA_NOME}
+          items={activeBatchItems}
+          companyName={activeCostCenter}
+          costCenterSummaries={costCenterSummaries}
+          selectedCostCenter={activeCostCenter}
+          onSelectCostCenter={setSelectedCostCenter}
           loteFolderUrl={state.folders.loteUrl}
           creds={creds}
           isDemo={isDemo}
@@ -534,10 +679,10 @@ export const App: React.FC = () => {
 
       {activeTab === 'labs' && (
         <LabsView
-          config={state.config}
+          companies={state.companies}
           labs={state.labs}
           isBusy={isBusy || isSyncing}
-          onSaveConfig={handleSaveConfig}
+          onSaveCompanies={handleSaveCompanies}
           onSaveLabs={handleSaveLabs}
         />
       )}

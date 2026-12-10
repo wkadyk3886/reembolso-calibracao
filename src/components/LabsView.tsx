@@ -1,14 +1,24 @@
 import React, { useMemo, useState } from 'react';
-import { Building2, Edit3, Plus, Save, Search, Trash2, X } from 'lucide-react';
-import type { AppConfigMap, Laboratory } from '../domain/types';
+import { Building2, Edit3, Plus, Save, Search, Star, Trash2, X } from 'lucide-react';
+import type { CompanyProfile, Laboratory } from '../domain/types';
 
 interface LabsViewProps {
-  config: AppConfigMap;
+  companies: CompanyProfile[];
   labs: Laboratory[];
   isBusy: boolean;
-  onSaveConfig: (nextConfig: Partial<AppConfigMap>) => Promise<void>;
+  onSaveCompanies: (nextCompanies: CompanyProfile[]) => Promise<void>;
   onSaveLabs: (nextLabs: Laboratory[]) => Promise<void>;
 }
+
+const EMPTY_COMPANY: CompanyProfile = {
+  id: '',
+  nome: '',
+  apelidos: '',
+  endereco: '',
+  termos: '',
+  padrao: false,
+  observacoes: '',
+};
 
 const EMPTY_LAB: Laboratory = {
   id: '',
@@ -25,26 +35,17 @@ const EMPTY_LAB: Laboratory = {
 };
 
 export const LabsView: React.FC<LabsViewProps> = ({
-  config,
+  companies,
   labs,
   isBusy,
-  onSaveConfig,
+  onSaveCompanies,
   onSaveLabs,
 }) => {
-  const [companyName, setCompanyName] = useState(config.EMPRESA_NOME || '');
-  const [companyAddr, setCompanyAddr] = useState(config.EMPRESA_ENDERECO || '');
-  const [companyTerms, setCompanyTerms] = useState(config.EMPRESA_TERMOS || '');
-
   const [query, setQuery] = useState('');
+  const [editingCompany, setEditingCompany] = useState<CompanyProfile | null>(null);
+  const [isNewCompany, setIsNewCompany] = useState(false);
   const [editingLab, setEditingLab] = useState<Laboratory | null>(null);
   const [isNewLab, setIsNewLab] = useState(false);
-
-  // Keep local form synchronized if config arrives after initial load
-  React.useEffect(() => {
-    setCompanyName(config.EMPRESA_NOME || '');
-    setCompanyAddr(config.EMPRESA_ENDERECO || '');
-    setCompanyTerms(config.EMPRESA_TERMOS || '');
-  }, [config.EMPRESA_NOME, config.EMPRESA_ENDERECO, config.EMPRESA_TERMOS]);
 
   const filteredLabs = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -57,13 +58,50 @@ export const LabsView: React.FC<LabsViewProps> = ({
     );
   }, [labs, query]);
 
-  const handleSaveCompany = async (e: React.FormEvent) => {
+  const handleSaveCompanyModal = async (e: React.FormEvent) => {
     e.preventDefault();
-    await onSaveConfig({
-      EMPRESA_NOME: companyName.trim() || 'EMPRESA',
-      EMPRESA_ENDERECO: companyAddr.trim(),
-      EMPRESA_TERMOS: companyTerms.trim(),
-    });
+    if (!editingCompany || !editingCompany.nome.trim()) return;
+
+    const normalized: CompanyProfile = {
+      ...editingCompany,
+      id: editingCompany.id || `EMP-${Date.now()}`,
+      nome: editingCompany.nome.trim().toUpperCase(),
+    };
+
+    let nextCompanies = isNewCompany
+      ? [...companies, normalized]
+      : companies.map((c) => (c.id === normalized.id ? normalized : c));
+
+    if (normalized.padrao) {
+      nextCompanies = nextCompanies.map((c) => ({
+        ...c,
+        padrao: c.id === normalized.id,
+      }));
+    } else if (!nextCompanies.some((c) => c.padrao) && nextCompanies.length > 0) {
+      nextCompanies = nextCompanies.map((c, idx) => ({ ...c, padrao: idx === 0 }));
+    }
+
+    await onSaveCompanies(nextCompanies);
+    setEditingCompany(null);
+    setIsNewCompany(false);
+  };
+
+  const handleDeleteCompany = async (comp: CompanyProfile) => {
+    if (companies.length <= 1) {
+      window.alert('Mantenha pelo menos uma empresa cadastrada.');
+      return;
+    }
+    if (!window.confirm(`Remover a empresa / filial "${comp.nome}" da lista?`)) return;
+    let next = companies.filter((c) => c.id !== comp.id);
+    if (!next.some((c) => c.padrao) && next.length > 0) {
+      next = next.map((c, idx) => ({ ...c, padrao: idx === 0 }));
+    }
+    await onSaveCompanies(next);
+  };
+
+  const handleSetDefaultCompany = async (comp: CompanyProfile) => {
+    const next = companies.map((c) => ({ ...c, padrao: c.id === comp.id }));
+    await onSaveCompanies(next);
   };
 
   const handleSaveLabModal = async (e: React.FormEvent) => {
@@ -92,64 +130,82 @@ export const LabsView: React.FC<LabsViewProps> = ({
 
   return (
     <>
-      <section className="surface-card">
-        <div className="section-toolbar" style={{ marginBottom: 12 }}>
+      <section className="surface-card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <div className="section-toolbar">
           <h2 className="section-heading" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <Building2 size={18} color="#1D4ED8" />
-            Endereço Base da Sua Empresa (Origem nos Envios / Destino nas Retiradas)
+            Empresas, Filiais e Centros de Custo ({companies.length})
           </h2>
+          <button
+            id="btn-add-company"
+            type="button"
+            className="btn btn-primary btn-sm"
+            disabled={isBusy}
+            onClick={() => {
+              setIsNewCompany(true);
+              setEditingCompany({ ...EMPTY_COMPANY });
+            }}
+          >
+            <Plus size={16} />
+            Nova Empresa / Filial
+          </button>
         </div>
 
-        <form onSubmit={handleSaveCompany} className="receipt-grid">
-          <div className="field-group">
-            <label className="field-label" htmlFor="input-company-name">
-              Sigla / Cabeçalho da Coluna B
-            </label>
-            <input
-              id="input-company-name"
-              type="text"
-              className="input"
-              value={companyName}
-              onChange={(e) => setCompanyName(e.target.value)}
-              placeholder="Ex: EMPRESA"
-            />
-          </div>
-
-          <div className="field-group span-2">
-            <label className="field-label" htmlFor="input-company-addr">
-              Endereço Completo
-            </label>
-            <input
-              id="input-company-addr"
-              type="text"
-              className="input"
-              value={companyAddr}
-              onChange={(e) => setCompanyAddr(e.target.value)}
-              placeholder="Av. ..., número - Bairro, Cidade - UF, CEP"
-            />
-          </div>
-
-          <div className="field-group">
-            <label className="field-label" htmlFor="input-company-terms">
-              Termos / Variações de Busca
-            </label>
-            <input
-              id="input-company-terms"
-              type="text"
-              className="input"
-              value={companyTerms}
-              onChange={(e) => setCompanyTerms(e.target.value)}
-              placeholder="rua, numero, cep, apelidos"
-            />
-          </div>
-
-          <div className="field-group span-4" style={{ alignItems: 'flex-end', marginTop: 4 }}>
-            <button id="btn-save-company" type="submit" className="btn btn-primary btn-sm" disabled={isBusy}>
-              <Save size={15} />
-              Salvar Dados da Empresa
-            </button>
-          </div>
-        </form>
+        <div className="labs-grid">
+          {companies.map((comp) => (
+            <article key={comp.id} className="lab-card">
+              <div className="lab-title-row">
+                <span className="lab-name">{comp.nome}</span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  {comp.padrao ? (
+                    <span className="acred-badge">SEDE / PADRÃO</span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      title="Definir como empresa padrão"
+                      disabled={isBusy}
+                      onClick={() => handleSetDefaultCompany(comp)}
+                    >
+                      <Star size={14} />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    title="Editar empresa / filial"
+                    onClick={() => {
+                      setIsNewCompany(false);
+                      setEditingCompany({ ...comp });
+                    }}
+                  >
+                    <Edit3 size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn btn-danger-ghost"
+                    title="Excluir empresa / filial"
+                    disabled={companies.length <= 1}
+                    onClick={() => handleDeleteCompany(comp)}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </div>
+              </div>
+              <div className="lab-sub">{comp.endereco || 'Endereço não cadastrado'}</div>
+              {comp.apelidos && (
+                <div className="lab-sub" style={{ color: 'var(--ink-muted)', fontSize: '0.78rem' }}>
+                  Apelidos: {comp.apelidos}
+                </div>
+              )}
+              {comp.observacoes && (
+                <div className="lab-sub" style={{ color: 'var(--amber-ink)', fontSize: '0.78rem' }}>
+                  {comp.observacoes}
+                </div>
+              )}
+            </article>
+          ))}
+        </div>
       </section>
 
       <div className="section-toolbar">
@@ -346,6 +402,93 @@ export const LabsView: React.FC<LabsViewProps> = ({
               <button type="submit" className="btn btn-primary" disabled={isBusy}>
                 <Save size={15} />
                 Salvar Laboratório
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {editingCompany && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-company-title">
+          <form className="modal-panel" onSubmit={handleSaveCompanyModal}>
+            <div className="modal-header">
+              <h3 id="modal-company-title" className="modal-title">
+                {isNewCompany ? 'Adicionar Empresa / Filial' : `Editar ${editingCompany.nome}`}
+              </h3>
+              <button type="button" className="icon-btn" onClick={() => setEditingCompany(null)}>
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="field-group">
+              <label className="field-label">Nome da Empresa / Centro de Custo *</label>
+              <input
+                type="text"
+                required
+                className="input"
+                placeholder="Ex: EMPRESA A, FILIAL SUL..."
+                value={editingCompany.nome}
+                onChange={(e) => setEditingCompany({ ...editingCompany, nome: e.target.value })}
+              />
+            </div>
+
+            <div className="field-group">
+              <label className="field-label">Apelidos de Reconhecimento (separados por vírgula)</label>
+              <input
+                type="text"
+                className="input"
+                value={editingCompany.apelidos}
+                onChange={(e) => setEditingCompany({ ...editingCompany, apelidos: e.target.value })}
+              />
+            </div>
+
+            <div className="field-group">
+              <label className="field-label">Endereço Completo</label>
+              <input
+                type="text"
+                className="input"
+                placeholder="Av. ..., número - Bairro, Cidade - UF, CEP"
+                value={editingCompany.endereco}
+                onChange={(e) => setEditingCompany({ ...editingCompany, endereco: e.target.value })}
+              />
+            </div>
+
+            <div className="field-group">
+              <label className="field-label">Termos do Endereço (rua, número, CEP para IA)</label>
+              <input
+                type="text"
+                className="input"
+                value={editingCompany.termos}
+                onChange={(e) => setEditingCompany({ ...editingCompany, termos: e.target.value })}
+              />
+            </div>
+
+            <div className="field-group">
+              <label className="field-label">Observações</label>
+              <input
+                type="text"
+                className="input"
+                value={editingCompany.observacoes}
+                onChange={(e) => setEditingCompany({ ...editingCompany, observacoes: e.target.value })}
+              />
+            </div>
+
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.86rem', fontWeight: 600 }}>
+              <input
+                type="checkbox"
+                checked={editingCompany.padrao}
+                onChange={(e) => setEditingCompany({ ...editingCompany, padrao: e.target.checked })}
+              />
+              Definir como empresa sede / padrão
+            </label>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
+              <button type="button" className="btn btn-secondary" onClick={() => setEditingCompany(null)}>
+                Cancelar
+              </button>
+              <button type="submit" className="btn btn-primary" disabled={isBusy}>
+                <Save size={15} />
+                Salvar Empresa
               </button>
             </div>
           </form>
