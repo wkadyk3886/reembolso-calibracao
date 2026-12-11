@@ -9,6 +9,7 @@ import {
   deleteRemoteItem,
   fetchRemoteState,
   processDriveInbox,
+  reopenRemoteBatch,
   reorderRemoteItems,
   saveRemoteCompanies,
   saveRemoteConfig,
@@ -541,6 +542,28 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleReopenBatch = async (batchId: string) => {
+    if (isDemo || !creds) return;
+    setIsBusy(true);
+    try {
+      const res = await reopenRemoteBatch(creds, batchId);
+      setState((prev) => ({
+        ...prev,
+        companies: res.companies.length > 0 ? res.companies : prev.companies,
+        items: res.items,
+        history: res.history,
+      }));
+      setActiveTab('lote');
+      notify(
+        `${res.reopenedCount} recibo(s) reabertos e separados em: ${res.costCenters.join(', ')}!`
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Erro ao reabrir lote.', true);
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
   const handleSaveCompanies = async (nextCompanies: CompanyProfile[]) => {
     const def = nextCompanies.find((c) => c.padrao) || nextCompanies[0];
     const nextCfgPatch: Partial<AppConfigMap> = def
@@ -692,12 +715,14 @@ export const App: React.FC = () => {
           creds={creds}
           config={state.config}
           isDemo={isDemo}
+          isBusy={isBusy || isSyncing}
           spreadsheetUrl={state.spreadsheetUrl}
           spreadsheetName={state.spreadsheetName}
           folders={state.folders}
           history={state.history}
           onConnect={handleConnect}
           onSaveConfig={handleSaveConfig}
+          onReopenBatch={handleReopenBatch}
           onSwitchToDemo={handleSwitchToDemo}
           onResetDemo={handleResetDemo}
           onNotify={notify}

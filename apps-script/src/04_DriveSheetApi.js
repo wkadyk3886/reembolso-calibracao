@@ -40,6 +40,7 @@ function onOpen() {
     .addItem('5. Reordenar e Renomear Recibos', 'reordenarPlanilhaManual')
     .addItem('6. Testar API Gemini', 'testarGeminiManual')
     .addItem('7. Importar Empresas do Drive', 'importarEmpresasDoDriveManual')
+    .addItem('8. Reabrir Último Lote por Empresa', 'reabrirUltimoLoteManual')
     .addToUi();
 }
 
@@ -1588,6 +1589,223 @@ function testarGeminiManual() {
   }
 }
 
+function formatHistoryCellDateIso(val, tz) {
+  if (val instanceof Date) {
+    return Utilities.formatDate(val, tz, 'yyyy-MM-dd');
+  }
+  return String(val || '').trim();
+}
+
+function formatHistoryCellHora(val, tz) {
+  if (val instanceof Date) {
+    return Utilities.formatDate(val, tz, 'HH:mm');
+  }
+  var s = String(val || '').trim();
+  var m = s.match(/(\d{2}:\d{2})/);
+  return m ? m[1] : s;
+}
+
+function handleReopenBatch(ss, payload) {
+  var folders = ensureFolderStructure(ss);
+  var config = getConfigMap(ss);
+  var companies = readCompanies(ss);
+  var defaultCc = getDefaultCompanyName(companies, config);
+  var histSheet = ensureHistorySheet(ss);
+  var lastRow = histSheet.getLastRow();
+  if (lastRow < 2) {
+    throw new Error('Não há lotes no Histórico para reabrir.');
+  }
+
+  var tz = Session.getScriptTimeZone();
+  var numCols = Math.max(15, histSheet.getLastColumn());
+  var values = histSheet.getRange(2, 1, lastRow - 1, numCols).getValues();
+  var targetBatchId = payload && payload.batchId ? String(payload.batchId).trim() : '';
+
+  if (!targetBatchId) {
+    for (var fIdx = values.length - 1; fIdx >= 0; fIdx--) {
+      var candidate = String(values[fIdx][0] || '').trim();
+      if (candidate) {
+        targetBatchId = candidate;
+        break;
+      }
+    }
+  }
+
+  if (!targetBatchId) {
+    throw new Error('Nenhum lote válido encontrado no Histórico.');
+  }
+
+  var matchingRowIndices = [];
+  var matchingRows = [];
+  var archiveFolderUrl = '';
+  for (var i = 0; i < values.length; i++) {
+    var row = values[i];
+    if (String(row[0] || '').trim() === targetBatchId) {
+      matchingRowIndices.push(i + 2);
+      matchingRows.push(row);
+      if (!archiveFolderUrl && row[4]) {
+        archiveFolderUrl = String(row[4]).trim();
+      }
+    }
+  }
+
+  if (matchingRows.length === 0) {
+    throw new Error('Lote "' + targetBatchId + '" não encontrado no Histórico.');
+  }
+
+  var existingItems = readCurrentItems(ss, true);
+  var companiesModified = false;
+  var touchedCostCenters = {};
+  var reopenedItems = [];
+
+  for (var j = 0; j < matchingRows.length; j++) {
+    var r = matchingRows[j];
+    var dataIso = formatHistoryCellDateIso(r[10], tz);
+    var hora = formatHistoryCellHora(r[11], tz);
+    var parsed = parseHistoryRowForReopen(
+      {
+        descricao: String(r[6] || ''),
+        centroCusto: String(r[14] || ''),
+        dataIso: dataIso,
+      },
+      companies,
+      defaultCc
+    );
+
+    var cc = parsed.centroCusto || defaultCc;
+    touchedCostCenters[cc] = true;
+
+    // Auto-register any newly discovered cost center in Empresas sheet
+    var knownCompany = false;
+    for (var cIdx = 0; cIdx < companies.length; cIdx++) {
+      if (normalizeLabelKey(companies[cIdx].nome) === normalizeLabelKey(cc)) {
+        cc = companies[cIdx].nome;
+        knownCompany = true;
+        break;
+      }
+    }
+    if (!knownCompany && cc) {
+      companies.push({
+        id: 'EMP-' + (companies.length + 1 < 10 ? '0' : '') + (companies.length + 1),
+        nome: cc,
+        apelidos: cc,
+        endereco: '',
+        termos: '',
+        padrao: false,
+        observacoes: 'Centro de custo criado ao reabrir lote do histórico',
+      });
+      companiesModified = true;
+    }
+
+    var linkRecibo = String(r[13] || '').trim();
+    var fileId = extractDriveFileIdFromUrl(linkRecibo);
+    var fileName = 'recibo ' + formatReceiptNumber(j + 1) + '.pdf';
+    var mimeType = 'application/pdf';
+    var fileUrl = linkRecibo;
+
+    if (fileId) {
+      try {
+        var driveFile = DriveApp.getFileById(fileId);
+        if (driveFile.isTrashed()) {
+          driveFile.setTrashed(false);
+        }
+        var targetSub = getCostCenterSubfolder(folders.lote, cc);
+        driveFile.moveTo(targetSub);
+        fileName = driveFile.getName();
+        mimeType = driveFile.getMimeType() || 'application/pdf';
+        fileUrl = driveFile.getUrl();
+      } catch (moveErr) {
+        // Keep metadata even if file was already moved/removed
+      }
+    }
+
+    var itemObj = {
+      id: Utilities.getUuid(),
+      reciboNum: formatReceiptNumber(j + 1),
+      tipo: parsed.tipo || 'ENVIO',
+      dataIso: parsed.dataIso || dataIso,
+      hora: hora,
+      equipamentos: parsed.equipamentos || '',
+      obsExtra: parsed.obsExtra || '',
+      empresa: String(r[7] || 'VERIFICAR').trim(),
+      centroCusto: cc,
+      categoria: parsed.categoria || 'Calibração',
+      servico: normalizeServiceName(r[8]),
+      valor: parseBrazilianCurrency(r[9]),
+      status: 'OK',
+      motivoRevisao: '',
+      origem: '',
+      destino: '',
+      driveFileId: fileId,
+      nomeArquivo: fileName,
+      mimeType: mimeType,
+      driveFileUrl: fileUrl,
+    };
+    itemObj.snapshotCbi = buildCbiCellText(itemObj);
+    reopenedItems.push(itemObj);
+  }
+
+  if (companiesModified) {
+    writeCompanies(ss, companies);
+  }
+
+  var combinedItems = existingItems.concat(reopenedItems);
+  var syncedItems = renumberAndMoveByCostCenter(
+    folders.lote,
+    combinedItems,
+    defaultCc,
+    config.PREFIXO_RECIBO || 'recibo '
+  );
+  writeCurrentItems(ss, syncedItems);
+
+  // Remove reopened batch rows from Histórico (bottom to top)
+  for (var del = matchingRowIndices.length - 1; del >= 0; del--) {
+    histSheet.deleteRow(matchingRowIndices[del]);
+  }
+
+  // Move old archive folder to trash if only old summary tables remain
+  var oldFolderMatch = archiveFolderUrl.match(/\/folders\/([a-zA-Z0-9_-]{10,})/);
+  if (oldFolderMatch) {
+    try {
+      var oldFolder = DriveApp.getFolderById(oldFolderMatch[1]);
+      var remainingFiles = oldFolder.getFiles();
+      var hasNonSummaryFile = false;
+      while (remainingFiles.hasNext()) {
+        var rf = remainingFiles.next();
+        if (rf.isTrashed()) continue;
+        if (String(rf.getName() || '').indexOf('Tabela_Reembolso') !== 0) {
+          hasNonSummaryFile = true;
+          break;
+        }
+      }
+      if (!hasNonSummaryFile) {
+        oldFolder.setTrashed(true);
+      }
+    } catch (folderErr) {
+      // ignore folder cleanup errors
+    }
+  }
+
+  return {
+    ok: true,
+    reopenedCount: reopenedItems.length,
+    costCenters: Object.keys(touchedCostCenters),
+    companies: readCompanies(ss),
+    items: syncedItems,
+    history: readHistoryBatches(ss),
+  };
+}
+
+function reabrirUltimoLoteManual() {
+  var ss = getSpreadsheet();
+  var res = handleReopenBatch(ss, {});
+  SpreadsheetApp.getUi().alert(
+    res.reopenedCount +
+      ' recibo(s) reabertos para o Lote Atual!\n\nCentros de custo separados: ' +
+      res.costCenters.join(', ')
+  );
+}
+
 function importarEmpresasDoDriveManual() {
   var ss = getSpreadsheet();
   var seeded = tryLoadCompaniesJsonFromDrive(ss);
@@ -1611,7 +1829,7 @@ function doGet() {
   return jsonOutput({
     ok: true,
     service: 'reembolso-calibracao-api',
-    version: '1.1.0',
+    version: '1.2.0',
   });
 }
 
@@ -1683,6 +1901,9 @@ function doPost(e) {
       }
       if (action === 'closeBatch') {
         return jsonOutput(handleCloseBatch(ss, payload));
+      }
+      if (action === 'reopenBatch') {
+        return jsonOutput(handleReopenBatch(ss, payload));
       }
       if (action === 'saveLabs') {
         return jsonOutput(handleSaveLabs(ss, payload));

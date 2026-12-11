@@ -28,12 +28,14 @@ interface SettingsHistoryViewProps {
   creds: ApiCredentials | null;
   config: AppConfigMap;
   isDemo: boolean;
+  isBusy: boolean;
   spreadsheetUrl: string;
   spreadsheetName: string;
   folders: DriveFolders;
   history: HistoryBatch[];
   onConnect: (creds: ApiCredentials) => Promise<void>;
   onSaveConfig: (nextConfig: Partial<AppConfigMap>) => Promise<void>;
+  onReopenBatch: (batchId: string) => Promise<void>;
   onSwitchToDemo: () => void;
   onResetDemo: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
@@ -43,12 +45,14 @@ export const SettingsHistoryView: React.FC<SettingsHistoryViewProps> = ({
   creds,
   config,
   isDemo,
+  isBusy,
   spreadsheetUrl,
   spreadsheetName,
   folders,
   history,
   onConnect,
   onSaveConfig,
+  onReopenBatch,
   onSwitchToDemo,
   onResetDemo,
   onNotify,
@@ -63,6 +67,7 @@ export const SettingsHistoryView: React.FC<SettingsHistoryViewProps> = ({
   const [showQrModal, setShowQrModal] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
   const [expandedBatchId, setExpandedBatchId] = useState<string | null>(null);
+  const [confirmReopenId, setConfirmReopenId] = useState<string | null>(null);
 
   useEffect(() => {
     setUrlInput(creds?.url || '');
@@ -382,7 +387,7 @@ export const SettingsHistoryView: React.FC<SettingsHistoryViewProps> = ({
                       </div>
                     </div>
 
-                    <div style={{ display: 'flex', gap: 8 }}>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                       {batch.pastaDriveUrl && (
                         <a
                           href={batch.pastaDriveUrl}
@@ -393,6 +398,42 @@ export const SettingsHistoryView: React.FC<SettingsHistoryViewProps> = ({
                           <ExternalLink size={14} />
                           Pasta Drive
                         </a>
+                      )}
+                      {!isDemo && confirmReopenId === batch.id ? (
+                        <>
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            disabled={isBusy}
+                            onClick={async () => {
+                              setConfirmReopenId(null);
+                              await onReopenBatch(batch.id);
+                            }}
+                          >
+                            <RotateCcw size={14} />
+                            Confirmar reabertura
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            disabled={isBusy}
+                            onClick={() => setConfirmReopenId(null)}
+                          >
+                            Cancelar
+                          </button>
+                        </>
+                      ) : (
+                        !isDemo && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            disabled={isBusy}
+                            onClick={() => setConfirmReopenId(batch.id)}
+                          >
+                            <RotateCcw size={14} />
+                            Reabrir por Empresa
+                          </button>
+                        )
                       )}
                       <button
                         type="button"

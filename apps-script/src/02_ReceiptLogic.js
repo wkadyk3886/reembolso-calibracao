@@ -275,6 +275,124 @@ function resolveSupportedMimeType(fileName, rawMimeType) {
   return '';
 }
 
+function normalizeLabelKey(str) {
+  return String(str || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function matchRegisteredCompanyLabel(label, companies) {
+  var normLabel = normalizeLabelKey(label);
+  if (!normLabel || !companies || !companies.length) return '';
+  for (var i = 0; i < companies.length; i++) {
+    var comp = companies[i];
+    if (!comp || !comp.nome) continue;
+    if (normalizeLabelKey(comp.nome) === normLabel) return String(comp.nome).trim();
+    var aliases = String(comp.apelidos || '')
+      .split(',')
+      .map(function (a) {
+        return normalizeLabelKey(a);
+      })
+      .filter(Boolean);
+    for (var j = 0; j < aliases.length; j++) {
+      if (aliases[j] === normLabel) return String(comp.nome).trim();
+    }
+  }
+  return '';
+}
+
+function extractDriveFileIdFromUrl(url) {
+  var raw = String(url || '').trim();
+  if (!raw) return '';
+  var m = raw.match(/\/d\/([a-zA-Z0-9_-]{10,})/);
+  if (m) return m[1];
+  var q = raw.match(/[?&]id=([a-zA-Z0-9_-]{10,})/);
+  return q ? q[1] : '';
+}
+
+function parseHistoryRowForReopen(row, companies, defaultCompany) {
+  var descricao = String((row && row.descricao) || '').trim();
+  var lines = descricao ? descricao.split(/\r?\n/) : [''];
+  var fallbackYear =
+    row && row.dataIso ? String(row.dataIso).slice(0, 4) : String(new Date().getFullYear());
+  var parsedFirst = parseCbiFirstLine(lines[0] || '', fallbackYear);
+  var trailingTag = String(parsedFirst.obsExtra || '').trim();
+  var equipamentos = lines
+    .slice(1)
+    .map(function (l) {
+      return l.trim();
+    })
+    .filter(Boolean)
+    .join('\n');
+
+  var explicitCc = String((row && row.centroCusto) || '').trim();
+  var centroCusto = explicitCc;
+  var obsExtra = trailingTag;
+
+  if (!centroCusto && trailingTag) {
+    var matchedByTag = matchRegisteredCompanyLabel(trailingTag, companies);
+    if (matchedByTag) {
+      centroCusto = matchedByTag;
+      obsExtra = '';
+    } else if (trailingTag.charAt(0) !== '(') {
+      centroCusto = trailingTag
+        .replace(/ÇÂO/gi, 'ÇÃO')
+        .replace(/çâo/gi, 'ção')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .toUpperCase();
+      obsExtra = '';
+    }
+  } else if (centroCusto && trailingTag) {
+    if (normalizeLabelKey(trailingTag) === normalizeLabelKey(centroCusto)) {
+      obsExtra = '';
+    }
+  }
+
+  if (!centroCusto) {
+    var normFull = normalizeLabelKey(descricao);
+    if (companies && companies.length) {
+      for (var i = 0; i < companies.length; i++) {
+        var c = companies[i];
+        if (!c || !c.nome || c.padrao) continue;
+        var normName = normalizeLabelKey(c.nome);
+        if (normName && normFull.indexOf(normName) !== -1) {
+          centroCusto = String(c.nome).trim();
+          break;
+        }
+      }
+    }
+  }
+
+  if (!centroCusto) {
+    centroCusto = String(defaultCompany || 'EMPRESA').trim();
+  }
+
+  var categoria = parsedFirst.categoria || 'Calibração';
+  if (normalizeLabelKey(categoria) === 'CALIBRACAO') {
+    var normBody = normalizeLabelKey(equipamentos + ' ' + trailingTag);
+    var looksLikeParts =
+      /\b(MANCAL|MANCAIS|ROLAMENTO|ROLAMENTOS|PECA|PECAS|EIXO|MANUTENCAO)\b/.test(normBody);
+    var mentionsCalibration = /\bCALIBRACAO\b/.test(normalizeLabelKey(equipamentos));
+    if (looksLikeParts && !mentionsCalibration) {
+      categoria = 'Peças';
+    }
+  }
+
+  return {
+    tipo: parsedFirst.tipo,
+    dataIso: (row && row.dataIso) || parsedFirst.dataIso,
+    categoria: categoria,
+    centroCusto: centroCusto,
+    equipamentos: equipamentos,
+    obsExtra: obsExtra,
+  };
+}
+
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     formatReceiptNumber: formatReceiptNumber,
@@ -289,5 +407,7 @@ if (typeof module !== 'undefined' && module.exports) {
     computeTwoPassRenamePlan: computeTwoPassRenamePlan,
     reconcileManualSheetEdits: reconcileManualSheetEdits,
     resolveSupportedMimeType: resolveSupportedMimeType,
+    extractDriveFileIdFromUrl: extractDriveFileIdFromUrl,
+    parseHistoryRowForReopen: parseHistoryRowForReopen,
   };
 }

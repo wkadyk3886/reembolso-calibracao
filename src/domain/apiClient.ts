@@ -226,6 +226,34 @@ export async function closeRemoteBatch(
   };
 }
 
+export async function reopenRemoteBatch(
+  creds: ApiCredentials,
+  batchId: string
+): Promise<{
+  reopenedCount: number;
+  costCenters: string[];
+  companies: CompanyProfile[];
+  items: ReceiptItem[];
+  history: HistoryBatch[];
+}> {
+  const res = await callApi<
+    AppsScriptResponse & {
+      reopenedCount: number;
+      costCenters: string[];
+      companies: CompanyProfile[];
+      items: ReceiptItem[];
+      history: HistoryBatch[];
+    }
+  >(creds, 'reopenBatch', { batchId });
+  return {
+    reopenedCount: Number(res.reopenedCount || 0),
+    costCenters: res.costCenters || [],
+    companies: res.companies || [],
+    items: res.items || [],
+    history: res.history || [],
+  };
+}
+
 export async function saveRemoteLabs(
   creds: ApiCredentials,
   labs: Laboratory[]

@@ -206,4 +206,56 @@ describe('02_ReceiptLogic', () => {
     expect(reconciled.item.obsExtra).toBe('(urgente)');
     expect(reconciled.item.equipamentos).toBe('2x Mangueira');
   });
+
+  it('parses legacy history rows into separate cost centers and categories on reopen', () => {
+    const companies = [
+      { nome: 'MATRIZ', apelidos: 'MATRIZ, SEDE', padrao: true },
+      { nome: 'FILIAL SUL', apelidos: 'FILIAL SUL, SUL', padrao: false },
+    ];
+
+    const fromTagNewCc = logic.parseHistoryRowForReopen(
+      {
+        descricao: 'RETIRADA  Calibração 19/11   MANUTENÇÂO OFICINA\nretirada Mancais e rolamento',
+        centroCusto: '',
+        dataIso: '2026-11-19',
+      },
+      companies,
+      'MATRIZ'
+    );
+    expect(fromTagNewCc.tipo).toBe('RETIRADA');
+    expect(fromTagNewCc.centroCusto).toBe('MANUTENÇÃO OFICINA');
+    expect(fromTagNewCc.categoria).toBe('Peças');
+    expect(fromTagNewCc.equipamentos).toBe('retirada Mancais e rolamento');
+    expect(fromTagNewCc.obsExtra).toBe('');
+
+    const fromTagKnownCc = logic.parseHistoryRowForReopen(
+      {
+        descricao: 'RETIRADA  Calibração 25/11   Filial Sul\nTermômetro Digital',
+        centroCusto: '',
+        dataIso: '2026-11-25',
+      },
+      companies,
+      'MATRIZ'
+    );
+    expect(fromTagKnownCc.centroCusto).toBe('FILIAL SUL');
+    expect(fromTagKnownCc.categoria).toBe('Calibração');
+    expect(fromTagKnownCc.equipamentos).toBe('Termômetro Digital');
+
+    const explicitCc = logic.parseHistoryRowForReopen(
+      {
+        descricao: 'ENVIO  Calibração 02/12   MATRIZ\nManômetro 7MPa',
+        centroCusto: 'MATRIZ',
+        dataIso: '2026-12-02',
+      },
+      companies,
+      'MATRIZ'
+    );
+    expect(explicitCc.centroCusto).toBe('MATRIZ');
+    expect(explicitCc.categoria).toBe('Calibração');
+    expect(explicitCc.equipamentos).toBe('Manômetro 7MPa');
+
+    expect(
+      logic.extractDriveFileIdFromUrl('https://drive.google.com/file/d/abc123_XYZ-9/view?usp=drivesdk')
+    ).toBe('abc123_XYZ-9');
+  });
 });
